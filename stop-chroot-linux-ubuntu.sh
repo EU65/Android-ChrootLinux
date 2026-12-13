@@ -45,23 +45,7 @@ export HOME=/root
 export LOGNAME=root
 unset LD_PRELOAD
 
-chroot_power off || bllog '[-] 唤醒锁释放失败'
-#杀掉所有进程
-kill_chroot_pids || exit 1
-
-#卸载所有挂载
-echo ""
-echo "正在卸载所有挂载..."
-unmount_linux_chroot
-
-#兜底：按挂载表清理残留（防止漏项累积，重装时被 rm -rf 穿透）
-unmount_leftover_mounts "$mnt"
-_left=$(leftover_mount_count "$mnt")
-if [ "$_left" != "0" ]; then
-    echo "警告: 仍有 $_left 个挂载点残留，请勿直接重装模块"
-else
-    echo "挂载已全部清理"
-fi
-
-echo ""
+cl_lock || { echo '实例正忙，取消停止'; exit 1; }
+cl_stop_instance "$mnt" || { echo '进程未退出或挂载未清理'; exit 1; }
+cl_unlock
 echo "Linux Chroot 已停止"

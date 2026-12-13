@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """把本仓库打包成 Magisk / KernelSU / APatch 模块 zip。"""
-import os, zipfile, hashlib
+import os, zipfile, hashlib, argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--module-only", action="store_true", help="仅更新已有系统的模块，不打包 RootFS")
+args = parser.parse_args()
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.environ.get('CHROOTLINUX_ZIP') or os.environ.get('ZIP_NAME') or os.path.join(HERE, 'ChrootLinux-Ubuntu26.04.1-LTS-arm64.zip')
@@ -49,6 +53,11 @@ FILES = [
 ]
 STORE = {'chroot-linux-ubuntu.tar.gz'}
 
+if args.module_only:
+    FILES.remove('chroot-linux-ubuntu.tar.gz')
+    if not os.environ.get('CHROOTLINUX_ZIP') and not os.environ.get('ZIP_NAME'):
+        OUT = os.path.join(HERE, 'ChrootLinux-module-only.zip')
+
 missing = [f for f in FILES if not os.path.isfile(os.path.join(HERE, f))]
 if missing:
     if 'chroot-linux-ubuntu.tar.gz' in missing:
@@ -57,6 +66,8 @@ if missing:
 if os.path.exists(OUT):
     os.remove(OUT)
 with zipfile.ZipFile(OUT, 'w') as z:
+    if args.module_only:
+        z.writestr('module-only.flag', 'skip\n')
     for f in FILES:
         ct = zipfile.ZIP_STORED if f in STORE else zipfile.ZIP_DEFLATED
         src = os.path.join(HERE, f)
@@ -74,7 +85,7 @@ with zipfile.ZipFile(OUT) as z:
     bad = z.testzip()
     names = z.namelist()
     n = len(names)
-    if bad or n != len(set(names)) or set(names) != set(FILES):
+    if bad or n != len(set(names)) or set(names) != set(FILES).union({'module-only.flag'} if args.module_only else set()):
         raise SystemExit(f'Invalid module ZIP: bad={bad}, entries={n}')
 size = os.path.getsize(OUT)
 md5 = hashlib.md5(open(OUT, 'rb').read()).hexdigest()

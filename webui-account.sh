@@ -26,6 +26,12 @@ ERR=$1"
     exit 0
 }
 
+if [ "$SELFTEST" != 1 ]; then
+    . "$M/functions.sh" || fail '加载模块失败'
+    busybox=$(detect_busybox)
+    cl_lock || fail '系统正忙，稍后重试'
+fi
+
 # 在 rootfs 内执行（自测时直接本机执行）
 runfs() {
     if [ "$SELFTEST" = "1" ]; then

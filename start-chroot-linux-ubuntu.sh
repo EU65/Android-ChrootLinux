@@ -51,10 +51,12 @@ if [ -z "$busybox" ] || [ ! -x "$busybox" ]; then
 fi
 bllog "[*] 使用busybox: $busybox"
 
-PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 
+cl_lock || { bllog '[-] 另一项操作正在运行或无法加锁'; exit 1; }
+PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 unset LD_PRELOAD PREFIX
 start_chroot_services || { bllog '[-] 启动失败'; exit 1; }
+cl_unlock
 
 #启动chroot
 if [ "$NO_SHELL" = "1" ]; then

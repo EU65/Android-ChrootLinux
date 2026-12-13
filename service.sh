@@ -40,7 +40,6 @@ if [ -z "$busybox" ] || [ ! -x "$busybox" ]; then
 fi
 bllog "[*] 使用busybox: $busybox"
 
-PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 
 #等待存储就绪（最多90秒）
 STORAGE_READY=0
@@ -58,8 +57,11 @@ if [ "$STORAGE_READY" -eq 0 ]; then
     bllog "[-] 存储未就绪，尝试继续挂载"
 fi
 
+cl_lock || { bllog '[-] 另一项操作正在运行或无法加锁'; exit 1; }
+PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 unset LD_PRELOAD PREFIX
 start_chroot_services || { bllog '[-] 启动失败'; exit 1; }
+cl_unlock
 
 #显示IP地址
 IP=$(get_device_ip)

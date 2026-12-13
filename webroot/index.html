@@ -636,6 +636,7 @@
      统一改用页面内确认弹层，行为可控且带取消反馈 */
   var confirmRes = null;
   function confirmBox(msg, okText) {
+    if (confirmRes) return Promise.resolve(false);
     return new Promise(function (res) {
       var layer = el("csheet");
       el("csheet-sub").textContent = msg;
@@ -709,23 +710,55 @@
   }
   el("btn-refresh-ip").onclick = function () { refreshDesc(true); };
 
+  // 本页操作与后台锁独立：状态刷新不能提前解除本页的互斥。
+  var status = null, statusTask = null;
+  function blocked() { return busy || !status || status.BUSY === "1"; }
+  function syncControls() {
+    var disabled = blocked();
+    ["btn-toggle", "btn-restart", "btn-baks", "bcreate", "brefresh"].forEach(function (id) {
+      el(id).disabled = disabled;
+    });
+    el("baklist").querySelectorAll("button").forEach(function (btn) { btn.disabled = disabled; });
+  }
   function setBusy(b) {
     busy = b;
-    ["btn-toggle", "btn-restart"].forEach(function (k) { el(k).disabled = b; });
+    syncControls();
   }
 
-  async function refresh() {
-    var out = await sh(scriptCall("webui-status.sh"));
+  // 自动刷新不排队；操作前后必须另取新快照，不复用操作前的在途结果。
+  async function refresh(force) {
+    if (force !== true && (busy || statusTask)) return;
+    if (statusTask) await statusTask;
+    statusTask = readStatus();
+    try { return await statusTask; }
+    finally { statusTask = null; }
+  }
+
+  async function readStatus() {
+    var timer, out;
+    try {
+      out = await Promise.race([sh(scriptCall("webui-status.sh")), new Promise(function (resolve) {
+        timer = setTimeout(function () { resolve(""); }, 5000);
+      })]);
+    } finally { clearTimeout(timer); }
     if (out === null) {
       el("banner").style.display = "block";
       el("banner").textContent = "未检测到 KernelSU WebUI 接口。请在 KernelSU 管理器里打开本模块的 WebUI。";
-      el("hint").textContent = "Magisk 不支持 WebUI，请用 /sdcard/start-chroot-linux-ubuntu.sh";
-      return;
     }
     var s = kv(decodeOut(out, "RUN="));
-    var running = s.RUN === "1";
     var b = el("badge");
-    b.textContent = running ? "运行中" : "已停止";
+    if (!/^[01]$/.test(s.RUN) || !/^[01]$/.test(s.BUSY) || !/^\d+$/.test(s.MNT)) {
+      status = null;
+      syncControls();
+      b.textContent = "状态未知";
+      b.className = "badge";
+      el("hint").textContent = "状态读取失败，等待重试";
+      return null;
+    }
+    status = s;
+    syncControls();
+    var running = s.RUN === "1", mounted = Number(s.MNT) > 0;
+    b.textContent = s.BUSY === "1" ? "操作中" : running ? "运行中" : mounted ? "挂载残留" : "已停止";
     b.className = "badge " + (running ? "on" : "off");
 
     var port = s.PORT || "?";
@@ -751,18 +784,29 @@
     el("btn-keep").dataset.enabled = s.KEEP;
     el("user").textContent = s.USER || "root";
     el("user").dataset.user = s.USER || "root";
-    el("mnt").textContent = (s.MNT || "0") + (running ? " 个挂载点" : "（应为 0）");
+    el("mnt").textContent = s.MNT + " 个挂载点";
     el("osver").textContent = s.OS || "—";
-    el("btn-mounts").hidden = !running;
+    el("btn-mounts").hidden = !running && !mounted;
 
     var tg = el("btn-toggle");
-    tg.textContent = running ? "停止" : "启动";
-    tg.className = "btn " + (running ? "danger" : "primary");
-    tg.dataset.running = running ? "1" : "0";
-
-    el("hint").textContent = running
-      ? ("ssh root@" + (lan || "127.0.0.1") + " -p " + port)
+    tg.textContent = running ? "停止" : mounted ? "清理挂载" : "启动";
+    tg.className = "btn " + (running || mounted ? "danger" : "primary");
+    el("hint").textContent = s.BUSY === "1" ? "后台任务执行中，请稍候"
+      : running ? ("ssh root@" + (lan || "127.0.0.1") + " -p " + port)
+      : mounted ? "SSH 未运行，仍有挂载，可清理或重启"
       : "已停止，点「启动」拉起 chroot";
+    return s;
+  }
+
+  async function exclusive(message, action, okText) {
+    if (blocked()) return;
+    setBusy(true);
+    try {
+      if (message && !(await confirmBox(message, okText))) return;
+      var s = await refresh(true);
+      if (!s || s.BUSY === "1") return toast(s ? "后台任务执行中，请稍候" : "无法确认当前状态");
+      await action(s);
+    } finally { setBusy(false); }
   }
 
   function copyText(v, okMsg) {
@@ -932,72 +976,75 @@
       var btns = d.querySelector(".rowbtns");
       var rb = document.createElement("button");
       rb.className = "btn mini"; rb.textContent = "回滚";
-      rb.onclick = async function () {
-        if (!(await confirmBox("回滚会先备份当前系统，然后停止 chroot 并用所选备份替换 rootfs。继续？"))) return;
-        toast("正在回滚…");
-        var r = await sh(scriptCall("webui-baks.sh", "rollback:" + it.name));
-        var o = decodeOut(r, "");
-        toast(o.indexOf("OK=") >= 0 ? "回滚完成" : (o.indexOf("ERR=") >= 0 ? o.slice(o.indexOf("ERR=") + 4) : "回滚失败"));
-        await loadBaks(); await refresh();
+      rb.onclick = function () {
+        return exclusive("回滚会先停止 chroot、备份当前系统，再用所选备份替换 rootfs。继续？", async function () {
+          toast("正在回滚…");
+          await backupAction("rollback:" + it.name, "回滚");
+        });
       };
       var db = document.createElement("button");
       db.className = "btn mini danger"; db.textContent = "删除";
-      db.onclick = async function () {
-        if (!(await confirmBox("删除这个 RootFS 备份？此操作不可恢复。", "删除"))) return;
-        var r = await sh(scriptCall("webui-baks.sh", "delete:" + it.name));
-        var o = decodeOut(r, "");
-        toast(o.indexOf("OK=") >= 0 ? "已删除" : (o.indexOf("ERR=") >= 0 ? o.slice(o.indexOf("ERR=") + 4) : "删除失败"));
-        await loadBaks();
+      db.onclick = function () {
+        return exclusive("删除这个 RootFS 备份？此操作不可恢复。", function () {
+          return backupAction("delete:" + it.name, "删除");
+        }, "删除");
       };
       btns.appendChild(rb); btns.appendChild(db);
       el("baklist").appendChild(d);
     });
+    syncControls();
   }
 
-  el("btn-baks").onclick = async function () {
-    el("bsheet").classList.add("on");
-    await loadBaks();
+  async function backupAction(arg, label) {
+    var raw = await sh(scriptCall("webui-baks.sh", arg));
+    var result = kv(decodeOut(raw, ""));
+    var line = result.OK && !result.ERR ? label + "完成：" + result.OK
+      : label + "失败：" + (result.ERR || "未收到成功回执，请检查备份日志");
+    toast(line);
+    var s = await refresh(true);
+    if (s && s.BUSY === "0") await loadBaks();
+    el("bsheet-sub").textContent = line;
+  }
+
+  el("btn-baks").onclick = function () {
+    return exclusive("", function () {
+      el("bsheet").classList.add("on");
+      return loadBaks();
+    });
   };
-  el("bcreate").onclick = async function () {
-    if (!(await confirmBox("立即备份会先停止 chroot 并卸载挂载，然后打包当前 RootFS；备份完成后也可以像其它备份一样回滚。", "开始备份"))) return;
+  el("bcreate").onclick = function () {
+    return exclusive("立即备份会先停止 chroot 并卸载挂载，然后打包当前 RootFS。继续？", createBackup, "开始备份");
+  };
+  async function createBackup() {
     var btn = el("bcreate");
-    btn.disabled = true; btn.textContent = "备份中…";
+    btn.textContent = "备份中…";
     toast("正在备份 RootFS…");
-    var done = false;
-    var prog = 0;
+    var done = false, poll;
+    el("bprog").hidden = false;
+    el("bbar").style.width = "0%";
+    // 串行采样；最后一次在途读取不可覆盖备份结果或新任务的进度。
+    async function progress() {
+      var raw = await sh('echo "$(cat /data/local/tmp/rootfs-bak.size 2>/dev/null) $(cat /data/local/tmp/rootfs-bak.prog 2>/dev/null)"');
+      if (done) return;
+      var parts = String(raw || "").split(" ");
+      var tn = Number(parts[0]) || 0, pn = Number(parts[1]) || 0;
+      var pct = tn > 0 ? Math.min(99, Math.floor(pn * 100 / tn)) : 0;
+      el("bbar").style.width = pct + "%";
+      el("bsheet-sub").textContent = "正在停止 chroot 并打包 RootFS：" + (tn > 0 ? (pct + "%（" + fmtSize(pn) + " / " + fmtSize(tn) + "）") : "准备中…") + "，请保持页面打开";
+      poll = setTimeout(progress, 800);
+    }
     try {
-      var bakP = sh(scriptCall("webui-baks.sh", "backup"));
-      /* 轮询进度：真实进度数由脚本实时写到 /data/local/tmp/rootfs-bak.size（总字节）
-         和 .prog（已完成字节），原始数字走 stdout，不经 base64 不回显到 UI */
-      el("bprog").hidden = false;
-      el("bbar").style.width = "0%";
-      var poll = setInterval(async function () {
-        var tot = await sh("cat /data/local/tmp/rootfs-bak.size 2>/dev/null || true").catch(function () { return ""; });
-        var pr = await sh("cat /data/local/tmp/rootfs-bak.prog 2>/dev/null || true").catch(function () { return ""; });
-        var tn = parseInt(tot, 10) || 0, pn = parseInt(pr, 10) || 0;
-        var pct = tn > 0 ? Math.min(99, Math.floor(pn * 100 / tn)) : (pn > 0 ? 99 : 0);
-        if (pct > prog) prog = pct;
-        el("bbar").style.width = (tn > 0 ? pct : 0) + "%";
-        el("bsheet-sub").textContent = "正在停止 chroot 并打包 RootFS：" + (tn > 0 ? (pct + "%（" + fmtSize(pn) + " / " + fmtSize(tn) + "）") : "准备中…") + "，请保持页面打开";
-        if (done) { clearInterval(poll); }
-      }, 800);
-      var r = await bakP;
-      done = true;
-      var o = decodeOut(r, "");
-      var line = o.indexOf("OK=") >= 0 ? ("备份完成：" + o.slice(o.indexOf("OK=") + 3).trim())
-               : o.indexOf("ERR=") >= 0 ? ("备份失败：" + o.slice(o.indexOf("ERR=") + 4).trim())
-               : "备份失败：脚本无输出，可查看 /data/local/tmp/rootfs-bak.log";
-      el("bsheet-sub").textContent = line;
-      toast(line);
-      await loadBaks();
+      poll = setTimeout(progress, 800);
+      await backupAction("backup", "备份");
     } finally {
       done = true;
+      clearTimeout(poll);
       el("bprog").hidden = true;
       el("bbar").style.width = "0%";
-      btn.disabled = false; btn.textContent = "立即备份";
+      btn.textContent = "立即备份";
     }
-  };
-  el("brefresh").onclick = loadBaks;
+  }
+  el("brefresh").onclick = function () { return exclusive("", loadBaks); };
 
   /* ---------- 仪表盘：采样 + 曲线 ---------- */
   var dashTimer = null;
@@ -1354,7 +1401,7 @@
       var em = /^ERR=(.*)$/m.exec(out);
       if (om) toast(om[1]);
       else if (em) toast("失败：" + em[1]);
-      else toast("操作完成");
+      else toast("未能确认操作结果");
     } finally {
       procSel = null;
       btn.textContent = "结束所选进程";
@@ -1400,44 +1447,56 @@
     });
   };
 
-  async function doStart() {
+  // KSU 可能只返回最后一行；显式转发退出状态，不能用管道末端或空输出判断成功。
+  async function checked(cmd) {
+    var out = await sh("( " + cmd + " ) >/dev/null 2>&1 && echo CL_OK || echo CL_FAIL");
+    return String(out || "").trim() === "CL_OK";
+  }
+
+  async function doStart(restart) {
     toast("正在启动…");
-    await sh('setsid sh ' + M + '/start-chroot-linux-ubuntu.sh --no-shell </dev/null >/data/local/tmp/webui_start.log 2>&1 &');
-    await new Promise(function (r) { setTimeout(r, 10000); });
-    await refresh();
-    toast(el("btn-toggle").dataset.running === "1" ? "启动完成" : "尚未确认启动，请检查 SSH 日志");
+    var script = M + "/start-chroot-linux-ubuntu.sh";
+    var launch = await sh("if [ -f " + script + " ] && command -v setsid >/dev/null; then setsid sh " + script +
+      " --no-shell </dev/null >/data/local/tmp/webui_start.log 2>&1 & echo CL_STARTED; fi");
+    if (String(launch || "").trim() !== "CL_STARTED") return toast("未能确认启动任务已提交");
+    var deadline = Date.now() + 45000;
+    for (var i = 0; i < 45 && Date.now() < deadline; i++) {
+      await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+      var s = await refresh(true);
+      if (s && s.RUN === "1" && s.BUSY === "0") {
+        toast(restart ? "重启完成" : "启动完成");
+        return;
+      }
+    }
+    toast("等待启动超时，尚未确认就绪，请检查启动日志");
   }
 
   async function doStop() {
-    if (!(await confirmBox("停止会终止 chroot 内所有进程（含 SSH 会话），继续？"))) return false;
     toast("正在停止…");
-    await sh('sh ' + M + '/stop-chroot-linux-ubuntu.sh 2>&1 | tail -6');
-    await new Promise(function (r) { setTimeout(r, 1500); });
-    await refresh();
-    if (el("btn-toggle").dataset.running === "1") { toast("未能确认 SSH 停止"); return false; }
-    toast("SSH 已停止");
+    var ok = await checked("sh " + M + "/stop-chroot-linux-ubuntu.sh");
+    var s = await refresh(true);
+    if (!ok || !s || s.BUSY !== "0" || s.RUN !== "0" || Number(s.MNT) !== 0) {
+      toast(!ok ? "停止失败，请检查日志" : "未能确认 SSH 已停止且挂载已清理");
+      return false;
+    }
     return true;
   }
 
-  el("btn-toggle").onclick = async function () {
-    if (busy) return;
-    setBusy(true);
-    try {
-      if (el("btn-toggle").dataset.running === "1") await doStop();
-      else await doStart();
-    } finally { setBusy(false); }
+  function needsStop(s) { return s.RUN === "1" || Number(s.MNT) > 0; }
+  el("btn-toggle").onclick = function () {
+    if (blocked()) return;
+    var stop = needsStop(status);
+    return exclusive(stop ? "停止并清理挂载会终止 chroot 内所有进程（含 SSH 会话），继续？" : "", async function (s) {
+      if (stop !== needsStop(s)) return toast("状态已变化，请重新操作");
+      if (!stop) return doStart(false);
+      if (await doStop()) toast("已停止并清理挂载");
+    });
   };
 
-  el("btn-restart").onclick = async function () {
-    if (busy) return;
-    if (!(await confirmBox("重启会先停止再启动，SSH 会断开几秒，继续？"))) return;
-    setBusy(true);
-    try {
-      await sh('sh ' + M + '/stop-chroot-linux-ubuntu.sh >/dev/null 2>&1');
-      await new Promise(function (r) { setTimeout(r, 1500); });
-      await doStart();
-      toast("重启完成");
-    } finally { setBusy(false); }
+  el("btn-restart").onclick = function () {
+    return exclusive("重启会先停止再启动，SSH 会断开，继续？", async function () {
+      if (await doStop()) await doStart(true);
+    });
   };
 
   var logTimer = null, logLast = null;
@@ -1693,7 +1752,7 @@
     } catch (e) { return toast("编码失败"); }
     toast("保存中…");
     var out = await sh("printf '%s' " + q(b64) + " | base64 -d > " + q(ctxFile.path) + " && echo OK");
-    if ((out || "").indexOf("OK") >= 0) {
+    if (String(out || "").trim() === "OK") {
       toast("已保存");
       el("editor").readOnly = true;
       el("btn-save").hidden = true;
@@ -1718,7 +1777,7 @@
     var n = el("rename-input").value.trim();
     if (!n) return toast("请输入名称");
     var dir = CUR === "/" ? "" : CUR;
-    await sh("mv " + q(ctxFile.path) + " " + q(dir + "/" + n));
+    if (!(await checked("mv " + q(ctxFile.path) + " " + q(dir + "/" + n)))) return toast("重命名失败");
     toast("已重命名");
     closeSheet();
     loadDir(CUR);
@@ -1727,15 +1786,15 @@
   el("btn-export").onclick = async function () {
     if (!ctxFile) return;
     var dest = "/storage/emulated/0/Download/" + ctxFile.name;
-    var out = await sh("mkdir -p /storage/emulated/0/Download; cp -rf " + q(ctxFile.path) + " " + q(dest) + " 2>&1 && echo OK");
-    if ((out || "").indexOf("OK") >= 0) toast("已导出到 Download/" + ctxFile.name);
+    var out = await sh("mkdir -p /storage/emulated/0/Download && cp -rf " + q(ctxFile.path) + " " + q(dest) + " 2>&1 && echo OK");
+    if (String(out || "").trim() === "OK") toast("已导出到 Download/" + ctxFile.name);
     else toast("导出失败：" + (out || "").slice(0, 80));
   };
 
   el("btn-delete").onclick = async function () {
     if (!ctxFile) return;
     if (!(await confirmBox("确定删除？\n" + ctxFile.path + "\n删除不可恢复", "删除"))) return;
-    await sh("rm -rf " + q(ctxFile.path));
+    if (!(await checked("rm -rf " + q(ctxFile.path)))) return toast("删除失败");
     toast("已删除");
     closeSheet();
     loadDir(CUR);
@@ -1774,14 +1833,25 @@
   };
 
   el("btn-mkdir-ok").onclick = async function () {
+    var btn = el("btn-mkdir-ok");
+    if (btn.disabled) return;
     var n = el("mkdir-input").value.trim();
-    if (!n) return toast("请输入名称");
-    var full = (CUR === "/" ? "" : CUR) + "/" + n;
-    if (mkMode === "file") await sh(": > " + q(full));
-    else await sh("mkdir -p " + q(full));
-    toast(mkMode === "file" ? "已创建文件" : "已创建目录");
-    closeSheet();
-    loadDir(CUR);
+    if (!n || n === "." || n === ".." || n.indexOf("/") >= 0) return toast("请输入有效名称");
+    var full = q((CUR === "/" ? "" : CUR) + "/" + n);
+    var file = mkMode === "file";
+    // 已存在或悬空链接均拒绝；子 shell 的 noclobber 防止检查后同名文件被截断。
+    var create = file ? "(set -C && : > " + full + ")" : "mkdir " + full;
+    btn.disabled = true;
+    try {
+      var out = await sh("if [ -e " + full + " ] || [ -L " + full + " ]; then echo CL_EXISTS; " +
+        "elif " + create + " 2>/dev/null; then echo CL_OK; else echo CL_FAIL; fi");
+      var result = String(out || "").trim();
+      if (result === "CL_EXISTS") return toast("已有同名文件或目录，请更换名称");
+      if (result !== "CL_OK") return toast("创建失败");
+      toast(file ? "已创建文件" : "已创建目录");
+      closeSheet();
+      loadDir(CUR);
+    } finally { btn.disabled = false; }
   };
 
   /* ---------- 上传 ---------- */
@@ -1791,6 +1861,7 @@
     var files = Array.prototype.slice.call(e.target.files || []);
     e.target.value = "";
     if (!files.length) return;
+    var uploaded = 0;
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
       if (f.size > 524288) { toast(f.name + " 超过 512KB，跳过"); continue; }
@@ -1803,9 +1874,10 @@
       }
       var b64 = btoa(bin);
       var out = await sh("printf '%s' " + q(b64) + " | base64 -d > " + q((CUR === "/" ? "" : CUR) + "/" + f.name) + " && echo OK");
-      if ((out || "").indexOf("OK") < 0) toast(f.name + " 写入失败");
+      if (String(out || "").trim() === "OK") uploaded++;
+      else toast(f.name + " 写入失败");
     }
-    toast("上传完成");
+    toast(uploaded === files.length ? "上传完成" : "成功上传 " + uploaded + " / " + files.length + "，其余失败或跳过");
     loadDir(CUR);
   };
 
@@ -1816,6 +1888,7 @@
     e.preventDefault();
   });
 
+  syncControls();
   refresh();
   logStart();
   setInterval(refresh, 5000);

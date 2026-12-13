@@ -63,6 +63,7 @@ if [ "$USE_QEMU" -eq 1 ]; then
     echo "QEMU_HOST_BIN=$QEMU_HOST_BIN"
 fi
 
+awk -v root="$WORK" '$5==root || index($5,root "/")==1 {bad=1} END {exit (bad || !NR)}' /proc/self/mountinfo || exit 1
 "${SUDO[@]}" rm -rf "$WORK"
 mkdir -p "$ROOTFS"
 
@@ -75,9 +76,10 @@ fi
 curl -fsSL -o "$WORK/$ARCHIVE" "$BASE_URL/$ARCHIVE"
 echo "$EXPECTED  $WORK/$ARCHIVE" | "${SUDO[@]}" sha256sum -c -
 
-tar -xzf "$WORK/$ARCHIVE" -C "$ROOTFS"
+"${SUDO[@]}" tar --numeric-owner -xzf "$WORK/$ARCHIVE" -C "$ROOTFS"
 [ -d "$ROOTFS/usr/bin" ] || { echo "rootfs 结构异常" >&2; exit 1; }
-cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+"${SUDO[@]}" rm -f "$ROOTFS/etc/resolv.conf"
+"${SUDO[@]}" cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
 
 cleanup_mounts() {
     "${SUDO[@]}" umount "$ROOTFS/dev/pts" 2>/dev/null || true
@@ -97,21 +99,20 @@ trap cleanup_mounts EXIT
 "${SUDO[@]}" chroot "$ROOTFS" /bin/bash -lc '
     set -e
     export DEBIAN_FRONTEND=noninteractive
-    mkdir -p /etc/apt/apt.conf.d
-    cat > /etc/apt/apt.conf.d/99chrootlinux-insecure <<'APTEOF'
-Acquire::AllowInsecureRepositories "true";
-Acquire::AllowDowngradeToInsecureRepositories "true";
-APT::Get::AllowUnauthenticated "true";
-APTEOF
-    apt-get update
+    apt-get -o APT::Update::Error-Mode=any update
     apt-get install -y --no-install-recommends \
         openssh-server openssl python3 ca-certificates
+    rm -f /etc/ssh/ssh_host_* /etc/resolv.conf
+    test ! -e /etc/apt/apt.conf.d/99chrootlinux-insecure
     apt-get clean
     rm -rf /var/lib/apt/lists/*
 '
 
 cleanup_mounts
 trap - EXIT
+if ! awk -v root="$ROOTFS" '$5==root || index($5,root "/")==1 {bad=1} END {exit (bad || !NR)}' /proc/self/mountinfo; then
+    echo 'RootFS still mounted, refusing to archive' >&2; exit 1
+fi
 
 "${SUDO[@]}" tar -czf "$OUT" -C "$STAGE" rootfs-ubuntu
 "${SUDO[@]}" chmod 644 "$OUT"

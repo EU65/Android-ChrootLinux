@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # 公共 RootFS 备份 / 回滚脚本
-# 安装器：rootfs-bak.sh backup
+# 安装器：rootfs-bak.sh backup:replace
 # WebUI：rootfs-bak.sh --webui list
 #        rootfs-bak.sh --webui rollback:<name>
 #        rootfs-bak.sh --webui delete:<name>
@@ -20,19 +20,11 @@ escape_freezer() {
 }
 escape_freezer
 
-M=/data/adb/modules/ChrootLinux
-[ -d "$M" ] || M=/data/adb/modules_update/ChrootLinux
+MODULE_DIR=$(CDPATH='' cd -P "$(dirname "$0")" && pwd) || exit 1
 LINUX_DIR=/data/local/linux
 BAK_DIR="$LINUX_DIR/bak"
 MNT="$LINUX_DIR/ubuntu"
-rootfs_name=ubuntu
 OUT=""
-busybox=""
-
-for bb in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
-    [ -x "$bb" ] && busybox="$bb" && break
-done
-[ -z "$busybox" ] && busybox=$(command -v busybox 2>/dev/null)
 
 # 排查日志：WebUI 静默失败时看这里（宿主 /data/local/tmp/rootfs-bak.log）
 LOGF=/data/local/tmp/rootfs-bak.log
@@ -67,7 +59,7 @@ die() {
 valid_name() {
     local n="$1"
     case "$n" in
-        */*|..*) return 1 ;;
+        *[!A-Za-z0-9._-]*|..*) return 1 ;;
         ubuntu-*.tar.gz|pre-rollback-*.tar.gz) return 0 ;;
         *) return 1 ;;
     esac
@@ -75,7 +67,7 @@ valid_name() {
 
 read_label() {
     local n="$1" v=""
-    [ -f "$BAK_DIR/$n.version" ] && v=$(tr -d '\r\n' < "$BAK_DIR/$n.version" 2>/dev/null)
+    [ ! -L "$BAK_DIR/$n.version" ] && [ -f "$BAK_DIR/$n.version" ] && v=$(tr -d '\r\n' < "$BAK_DIR/$n.version" 2>/dev/null)
     [ -n "$v" ] && { printf '%s' "$v"; return 0; }
     case "$n" in
         ubuntu-24*) printf 'Ubuntu 24.04 LTS arm64' ;;
@@ -89,150 +81,147 @@ current_label() {
     if [ -r "$MNT/etc/os-release" ]; then
         v=$(grep '^PRETTY_NAME=' "$MNT/etc/os-release" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
     fi
-    [ -z "$v" ] && v=$(tr -d '\r\n' < "$LINUX_DIR/rootfs-version.txt" 2>/dev/null)
+    [ -z "$v" ] && [ -f "$LINUX_DIR/rootfs-version.txt" ] && v=$(tr -d '\r\n' < "$LINUX_DIR/rootfs-version.txt" 2>/dev/null)
     case "$v" in
         *arm64*) printf '%s' "$v" ;;
         *) printf '%s arm64' "$v" ;;
     esac
 }
 
-# 停止 chroot 并卸载全部挂载，stdout 只输出残留挂载数这一个值
-# 优先复用 functions.sh 的成熟链路（与 stop-chroot-linux-ubuntu.sh 完全一致），
-# functions.sh 或 busybox 不可用时才退回本文件内的通用循环
-stop_and_unmount() {
-    local p root pid round mp left
-    blog "stop_and_unmount: begin mode=$MODE"
-    if [ -f "$M/functions.sh" ] && [ -n "$busybox" ]; then
-        mnt="$MNT"
-        # shellcheck disable=SC1091
-        . "$M/functions.sh"
-        chroot_power off >/dev/null 2>&1 || blog "wake unlock failed"
-        kill_chroot_pids >/dev/null 2>&1
-        blog "stop_and_unmount: chroot processes killed"
-        unmount_linux_chroot >/dev/null 2>&1
-        unmount_leftover_mounts "$mnt" >/dev/null 2>&1
-        left=$(leftover_mount_count "$mnt" 2>/dev/null)
-        left=${left:-0}
-        blog "stop_and_unmount: done left=$left (functions.sh path)"
-        printf '%s' "$left"
-        return 0
-    fi
-    blog "stop_and_unmount: functions.sh/busybox missing, fallback loop"
-    for p in /proc/[0-9]*; do
-        root=$(readlink "$p/root" 2>/dev/null) || continue
-        case "$root" in
-            "$MNT"|"$MNT"/*)
-                pid=${p##*/}
-                [ "$pid" = "$$" ] && continue
-                kill -9 "$pid" 2>/dev/null
-                ;;
-        esac
-    done
-    sleep 1 2>/dev/null || true
-    round=0
-    while [ "$round" -lt 5 ]; do
-        mp=$(awk -v p="$MNT" 'index($2,p)==1 { print length($2), $2 }' /proc/mounts 2>/dev/null | sort -rn | cut -d' ' -f2-)
-        [ -z "$mp" ] && break
-        printf '%s\n' "$mp" | while read -r m; do
-            umount -l "$m" 2>/dev/null || umount "$m" 2>/dev/null
-        done
-        round=$((round + 1))
-    done
-    left=$(awk -v p="$MNT" 'index($2,p)==1 { n++ } END { print n+0 }' /proc/mounts 2>/dev/null)
-    blog "stop_and_unmount: done left=${left:-0} (fallback path)"
-    printf '%s' "${left:-0}"
+
+# 所有递归删除均由公共白名单和实时挂载检查把关。OLD 永远不作为临时目录清扫。
+rb_stage='' rb_old='' rb_part='' rb_index='' rb_progress='' rb_commit=0
+rb_stop_progress() {
+    [ -n "$rb_progress" ] || return 0
+    kill "$rb_progress" 2>/dev/null
+    wait "$rb_progress" 2>/dev/null
+    rb_progress=''
+    rm -f /data/local/tmp/rootfs-bak.size /data/local/tmp/rootfs-bak.prog
 }
 
-# 只负责生成文件，成功时把文件名输出到 stdout
+rb_recover() {
+    [ -n "$rb_old" ] && [ -d "$rb_old" ] || return 0
+    cl_tree_clear "$rb_old" && cl_root_valid "$rb_old" || return 1
+    # mv 成功后复检失败：只移回本次部署的新树，不覆盖任何意外出现的路径。
+    if [ -e "$MNT" ] || [ -L "$MNT" ]; then
+        [ ! -e "$rb_stage/ubuntu" ] && [ ! -L "$rb_stage/ubuntu" ] &&
+            cl_tree_clear "$rb_stage" && cl_tree_clear "$MNT" &&
+            mv "$MNT" "$rb_stage/ubuntu" || return 1
+    fi
+    mv "$rb_old" "$MNT" && cl_tree_clear "$MNT" && cl_root_valid "$MNT"
+}
+
+rb_cleanup() {
+    trap - EXIT
+    trap '' HUP INT TERM
+    rb_stop_progress
+    if [ "$rb_commit" != 1 ] && ! rb_recover; then
+        blog "自动恢复未完成，保留现场：$rb_old $rb_stage"
+        return 1
+    fi
+    if [ -n "$rb_stage" ]; then
+        cl_tree_clear "$rb_stage" && cl_remove_tree "$rb_stage" || blog "保留暂存目录：$rb_stage"
+    fi
+    if [ -n "$rb_part$rb_index" ] && cl_tree_clear "$BAK_DIR"; then
+        [ -z "$rb_part" ] || rm -f "$rb_part" "$rb_part.version"
+        [ -z "$rb_index" ] || rm -f "$rb_index"
+    fi
+}
+
+# gzip 校验到流末尾；tar 必须完整可读且包含必需成员，不能仅凭文件非空发布。
+check_archive() {
+    local rb_file="$1"
+    [ ! -L "$rb_file" ] && [ -s "$rb_file" ] && [ -f "$rb_file" ] || return 1
+    [ -n "$rb_index" ] || rb_index=$(mktemp "$BAK_DIR/.index.XXXXXX") || return 1
+    "$busybox" gunzip -t < "$rb_file" &&
+        "$busybox" tar -tzf "$rb_file" > "$rb_index" &&
+        awk '
+            !/^ubuntu(\/|$)/ || /\/\.\.(\/|$)/ { bad=1 }
+            $0 == "ubuntu/usr/bin/bash" { bash=1 }
+            $0 == "ubuntu/etc/" || $0 == "ubuntu/etc" { etc=1 }
+            END { exit bad || !bash || !etc }
+        ' "$rb_index"
+}
+
+# 直接在持锁进程内调用，避免命令替换丢失清理状态。进度子进程不继承锁。
 make_backup() {
-    local prefix="$1" label ts name
-    [ -d "$MNT/usr/bin" ] || return 0
-    mkdir -p "$BAK_DIR" 2>/dev/null || return 1
-    label=$(current_label | sed 's/[^A-Za-z0-9._-]/_/g')
-    ts=$(date +%Y%m%d-%H%M%S)
-    name="$prefix-$label-$ts.tar.gz"
-    # 进度条分母：把 rootfs 总字节数写到临时文件，供 webui-baksize.sh 轮询
-    # 分母：rootfs 总字节数。两种算法都可能返回空/0，必须显式判空且判 0，
-    # 否则 total 停在 "0"（非空字符串）会让下面的 fallback 永远不生效，
-    # 进度百分比恒为 0、一行都打不出来。
-    total=0
-    if [ -n "$busybox" ]; then
-        total=$("$busybox" du -sb "$MNT" 2>/dev/null | cut -f1)
-    fi
-    case "${total:-0}" in ''|*[!0-9]*|0) total=0 ;; esac
-    if [ "$total" -eq 0 ] 2>/dev/null; then
-        total=$(du -sk "$MNT" 2>/dev/null | awk '{print $1*1024}')
-        case "${total:-0}" in ''|*[!0-9]*) total=0 ;; esac
-    fi
-    printf '%s' "${total:-0}" > /data/local/tmp/rootfs-bak.size 2>/dev/null
-    blog "make_backup: packing $name (total=${total:-0}B)"
-    # 进度分子：后台每 0.7s 读当前 tar.gz 已写字节写入 .prog（百分比=prog/total 由 WebUI 轮询）
-    # human 模式（安装器调用）额外向 stdout 打进度行，customize.sh 流式 ui_print；
-    # 限流：每涨 5% 或每 3 秒才打一行，避免刷屏把安装日志淹没。
-    rm -f /data/local/tmp/rootfs-bak.prog 2>/dev/null
+    local rb_prefix="$1" rb_label rb_ts rb_total rb_path
+    cl_tree_clear "$MNT" && cl_root_valid "$MNT" && cl_tree_clear "$BAK_DIR" || return 1
+    rb_label=$(current_label | sed 's/[^A-Za-z0-9._-]/_/g')
+    rb_ts=$(date +%Y%m%d-%H%M%S) || return 1
+    rb_part=$(mktemp "$BAK_DIR/.partial.XXXXXX") || return 1
+    rb_name="$rb_prefix-$rb_label-$rb_ts-${rb_part##*.}.tar.gz"
+    rb_path="$BAK_DIR/$rb_name"
+    [ ! -e "$rb_path" ] && [ ! -L "$rb_path" ] &&
+        [ ! -e "$rb_path.version" ] && [ ! -L "$rb_path.version" ] || return 1
+    rb_total=$("$busybox" du -sk "$MNT" 2>/dev/null | cut -f1)
+    case "$rb_total" in ''|*[!0-9]*) rb_total=0 ;; esac
+    rb_total=$((rb_total * 1024))
+    printf '%s' "$rb_total" > /data/local/tmp/rootfs-bak.size
     {
-        pg=0
-        _last_pct=-100
-        _last_ts=$(date +%s)
-        while [ "$pg" = "0" ] || kill -0 "$$" 2>/dev/null; do
-            pz=$(stat -c %s "$BAK_DIR/$name" 2>/dev/null || echo 0)
-            printf '%s' "$pz" > /data/local/tmp/rootfs-bak.prog 2>/dev/null
-            if [ "$MODE" = "human" ] && [ "${total:-0}" -gt 0 ] 2>/dev/null; then
-                _pct=$(( pz * 100 / total ))
-                [ "$_pct" -gt 100 ] && _pct=100
-                _now=$(date +%s)
-                if [ "$_pct" -ge $((_last_pct + 5)) ] || [ $((_now - _last_ts)) -ge 3 ]; then
-                    _last_pct=$_pct
-                    _last_ts=$_now
-                    # 必须写 stderr：make_backup 的 stdout 被 `name=$(make_backup ...)` 捕获成文件名，
-                    # 进度行写到 stdout 会污染文件名；安装器的 `> log 2>&1` 能同时收到两路。
-                    printf '  打包中 %d/%d MB (%d%%)\n' $((pz / 1048576)) $((total / 1048576)) "$_pct" >&2
+        prev=-100 last=0
+        while kill -0 "$$" 2>/dev/null; do
+            bytes=$(stat -c %s "$rb_part" 2>/dev/null) || break
+            printf '%s' "$bytes" > /data/local/tmp/rootfs-bak.prog
+            if [ "$MODE" = human ] && [ "$rb_total" -gt 0 ]; then
+                pct=$((bytes * 100 / rb_total))
+                now=$(date +%s)
+                if [ "$pct" -ge $((prev + 5)) ] || [ "$now" -ge $((last + 3)) ]; then
+                    prev=$pct last=$now
+                    printf '  打包中 %d/%d MB (%d%%)\n' $((bytes / 1048576)) $((rb_total / 1048576)) "$pct" >&2
                 fi
             fi
-            sleep 0.7
+            sleep 0.7 || break
         done
-    } &
-    PROG_PID=$!
-    if [ -n "$busybox" ]; then
-        PATH="/system/bin:$PATH" "$busybox" tar -czf "$BAK_DIR/$name" -C "$LINUX_DIR" "$rootfs_name" 2>/dev/null || { blog "make_backup: busybox tar failed"; kill "$PROG_PID" 2>/dev/null; return 1; }
-    else
-        PATH="/system/bin:$PATH" tar -czf "$BAK_DIR/$name" -C "$LINUX_DIR" "$rootfs_name" 2>/dev/null || { blog "make_backup: tar failed"; kill "$PROG_PID" 2>/dev/null; return 1; }
-    fi
-    kill "$PROG_PID" 2>/dev/null
-    printf '%s\n' "$label" > "$BAK_DIR/$name.version" 2>/dev/null
-    blog "make_backup: done $name"
-    rm -f /data/local/tmp/rootfs-bak.size /data/local/tmp/rootfs-bak.prog 2>/dev/null
-    printf '%s' "$name"
+    } 9>&- &
+    rb_progress=$!
+    cl_tree_clear "$MNT" || return 1
+    PATH="/system/bin:$PATH" "$busybox" tar -czf "$rb_part" -C "$LINUX_DIR" ubuntu || return 1
+    rb_stop_progress
+    check_archive "$rb_part" && cl_tree_clear "$MNT" && cl_root_valid "$MNT" &&
+        cl_tree_clear "$BAK_DIR" || return 1
+    printf '%s\n' "$rb_label" > "$rb_part.version" &&
+        mv "$rb_part.version" "$rb_path.version" && mv "$rb_part" "$rb_path" || return 1
+    rb_part=''
+    blog "已校验并发布 $rb_name"
+    return 0
 }
 
 ACTION="${1:-list}"
+# 安装期必须使用本次解压的函数库，容器内的锁令牌由安装器通过环境变量传入。
+[ -f "$MODULE_DIR/functions.sh" ] || die "缺少公共函数库"
+. "$MODULE_DIR/functions.sh" || die "公共函数库加载失败"
+[ ! -L "$LINUX_DIR" ] && [ -d "$LINUX_DIR" ] || die "系统目录异常"
+busybox=$(detect_busybox)
+cl_lock || die "系统正忙或无法加锁"
+trap 'rb_cleanup' EXIT
+trap 'exit 1' HUP INT TERM
+[ ! -L "$BAK_DIR" ] && mkdir -p "$BAK_DIR" && cl_tree_clear "$BAK_DIR" || die "备份目录或挂载状态异常"
 case "$ACTION" in
-    backup|backup:replace)
-        blog "action=backup mode=$MODE"
-        if [ ! -d "$MNT/usr/bin" ]; then
-            blog "backup: no rootfs, skip"
-            log "未检测到现有 rootfs，跳过备份"
-            exit 0
-        fi
-        if [ "$MODE" = "webui" ]; then
-            left=$(stop_and_unmount)
-            [ "$left" = "0" ] || die "仍有 $left 个挂载点未卸载，备份中止"
-        fi
-        log "重装系统：正在打包旧 rootfs"
-        name=$(make_backup ubuntu) || die "旧 rootfs 备份失败"
-        [ -n "$name" ] || die "旧 rootfs 备份失败"
-        log "旧 rootfs 已打包为 bak：$name"
-        if [ "$MODE" = "webui" ]; then
-            OUT="OK=已备份 $name"
-            emit
+    backup|backup:replace|rollback:*)
+        [ -x "$busybox" ] || die "未找到 busybox"
+        [ ! -L "$MNT" ] || die "rootfs 不能是符号链接"
+        if [ -e "$LINUX_DIR/chroot-linux-ubuntu" ] || [ -L "$LINUX_DIR/chroot-linux-ubuntu" ]; then
+            die "请先确认并迁移旧版 rootfs"
         fi
         ;;
+esac
+case "$ACTION" in
+    backup|backup:replace)
+        [ -d "$MNT" ] && cl_root_valid "$MNT" || die "rootfs 缺失或结构异常，拒绝备份和替换"
+        if [ "$MODE" = webui ]; then
+            cl_stop_instance "$MNT" >/dev/null 2>&1 || die "停止失败或挂载状态异常，备份中止"
+        fi
+        log "正在打包旧 rootfs"
+        make_backup ubuntu || die "旧 rootfs 备份或校验失败"
+        log "旧 rootfs 已打包为 bak：$rb_name"
+        if [ "$MODE" = webui ]; then OUT="OK=已备份 $rb_name"; emit; fi
+        ;;
     list)
-        mkdir -p "$BAK_DIR" 2>/dev/null
         OUT="EMPTY=1"
         for f in "$BAK_DIR"/*.tar.gz; do
-            [ -f "$f" ] || continue
             n=${f##*/}
+            valid_name "$n" && [ -f "$f" ] && [ ! -L "$f" ] || continue
             v=$(read_label "$n")
             s=$(wc -c < "$f" 2>/dev/null | tr -d ' ')
             if [ "$OUT" = "EMPTY=1" ]; then OUT="BAK=$n|$v|$s"; else OUT="$OUT
@@ -243,61 +232,62 @@ BAK=$n|$v|$s"; fi
     delete:*)
         n=${ACTION#delete:}
         valid_name "$n" || die "非法备份名"
-        [ -f "$BAK_DIR/$n" ] || die "备份不存在"
-        rm -f "$BAK_DIR/$n" "$BAK_DIR/$n.version" 2>/dev/null
+        [ -f "$BAK_DIR/$n" ] && [ ! -L "$BAK_DIR/$n" ] || die "备份不存在或异常"
+        cl_tree_clear "$BAK_DIR" && rm -f "$BAK_DIR/$n.version" "$BAK_DIR/$n" || die "删除失败"
         OUT="OK=已删除 $n"
         emit
         ;;
     rollback:*)
-        n=${ACTION#rollback:}
-        blog "action=rollback target=$n"
-        valid_name "$n" || die "非法备份名"
-        [ -f "$BAK_DIR/$n" ] || die "备份不存在"
-
-        left=$(stop_and_unmount)
-        [ "$left" = "0" ] || die "仍有 $left 个挂载点未卸载，回滚中止"
-
-        saved=$(make_backup pre-rollback) || die "回滚前备份当前 rootfs 失败"
-        if [ -n "$saved" ]; then
-            log "已备份当前 rootfs：$saved"
-            [ "$MODE" = "webui" ] && OUT="INFO=已备份当前 rootfs：$saved"
+        rb_target=${ACTION#rollback:}
+        valid_name "$rb_target" || die "非法备份名"
+        rb_existing=0
+        if [ -e "$MNT" ]; then
+            cl_root_valid "$MNT" || die "当前 rootfs 结构异常，拒绝替换"
+            rb_existing=1
         fi
-
-        STAGE="$LINUX_DIR/.rollback_stage"
-        rm -rf "$STAGE" 2>/dev/null
-        mkdir -p "$STAGE" 2>/dev/null || die "无法创建回滚暂存目录"
-        if [ -n "$busybox" ]; then
-            "$busybox" tar -xf "$BAK_DIR/$n" -C "$STAGE" 2>/dev/null || die "备份解压失败"
-        else
-            tar -xf "$BAK_DIR/$n" -C "$STAGE" 2>/dev/null || die "备份解压失败"
+        check_archive "$BAK_DIR/$rb_target" || die "备份损坏或结构异常"
+        rb_stage=$(mktemp -d "$LINUX_DIR/.rollback_stage.XXXXXX") || die "无法创建回滚暂存目录"
+        cl_tree_clear "$rb_stage" &&
+            "$busybox" tar -xzf "$BAK_DIR/$rb_target" -C "$rb_stage" || die "备份解压失败"
+        cl_tree_clear "$rb_stage" && cl_tree_clear "$rb_stage/ubuntu" &&
+            cl_root_valid "$rb_stage/ubuntu" || die "备份结构异常"
+        (cl_migrate_apt "$rb_stage/ubuntu") >/dev/null || die "APT 配置迁移失败"
+        if [ "$rb_existing" = 1 ]; then
+            cl_stop_instance "$MNT" >/dev/null 2>&1 || die "停止失败或挂载状态异常，回滚中止"
+            make_backup pre-rollback || die "回滚前备份或校验失败"
+            log "已备份当前 rootfs：$rb_name"
+            [ "$MODE" != webui ] || OUT="INFO=已备份当前 rootfs：$rb_name"
         fi
-        [ -d "$STAGE/$rootfs_name/usr/bin" ] || die "备份结构异常"
-
-        OLD="$LINUX_DIR/.ubuntu-old.$$"
-        rm -rf "$OLD" 2>/dev/null
-        if [ -d "$MNT" ]; then
-            mv "$MNT" "$OLD" 2>/dev/null || die "当前 rootfs 暂存失败"
+        cl_tree_clear "$rb_stage" && cl_root_valid "$rb_stage/ubuntu" || die "暂存目录异常"
+        if [ "$rb_existing" = 1 ]; then
+            rb_dest="$LINUX_DIR/.ubuntu-old.${rb_stage##*.}"
+            [ ! -e "$rb_dest" ] && [ ! -L "$rb_dest" ] || die "原系统暂存路径冲突"
+            cl_tree_clear "$MNT" && cl_root_valid "$MNT" || die "原系统状态已改变"
+            rb_old=$rb_dest
+            mv "$MNT" "$rb_old" || die "原系统暂存失败"
         fi
-        if ! mv "$STAGE/$rootfs_name" "$MNT" 2>/dev/null; then
-            if [ -d "$OLD" ]; then
-                mv "$OLD" "$MNT" 2>/dev/null
+        if ! { [ ! -e "$MNT" ] && [ ! -L "$MNT" ] && cl_tree_clear "$rb_stage" &&
+               mv "$rb_stage/ubuntu" "$MNT" && cl_tree_clear "$MNT" && cl_root_valid "$MNT"; }; then
+            if ! rb_recover; then
+                die "回滚失败，原系统保留在 $rb_old，请手动恢复"
             fi
-            die "备份恢复失败，已尝试恢复原 rootfs"
+            die "回滚失败，未替换原系统"
         fi
-        rm -rf "$OLD" "$STAGE" 2>/dev/null
-
-        v=$(read_label "$n")
-        [ -z "$v" ] && v=$(current_label)
-        printf '%s\n' "$v" > "$LINUX_DIR/rootfs-version.txt" 2>/dev/null
-        sh "$M/webui-desc.sh" >/dev/null 2>&1 || true
-        log "已回滚到 $n"
-        if [ "$MODE" = "webui" ]; then
+        rb_commit=1
+        if [ -n "$rb_old" ]; then
+            cl_tree_clear "$MNT" && cl_root_valid "$MNT" && cl_tree_clear "$rb_old" &&
+                cl_remove_tree "$rb_old" || blog "保留原系统：$rb_old"
+        fi
+        rb_v=$(read_label "$rb_target")
+        printf '%s\n' "$rb_v" > "$rb_stage/version" &&
+            mv -f "$rb_stage/version" "$LINUX_DIR/rootfs-version.txt" || blog "更新版本记录失败"
+        sh "$MODULE_DIR/webui-desc.sh" >/dev/null 2>&1 || :
+        log "已回滚到 $rb_target"
+        if [ "$MODE" = webui ]; then
             OUT="${OUT}
-OK=已回滚到 $n"
+OK=已回滚到 $rb_target"
             emit
         fi
         ;;
-    *)
-        die "未知操作"
-        ;;
+    *) die "未知操作" ;;
 esac

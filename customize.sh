@@ -22,60 +22,32 @@ LINUX_DIR=/data/local/linux
 mnt=$LINUX_DIR/$rootfs_name
 BAK_DIR="$LINUX_DIR/bak"
 
-# 展示用 rootfs 版本：优先取 zip 内 rootfs-version.txt，其次取已安装 rootfs 的 os-release
-get_rootfs_label() {
-    local _label="" _f="${1:-$mnt}/etc/os-release"
-    [ -f "$MODPATH/rootfs-version.txt" ] && _label=$(tr -d '\r\n' < "$MODPATH/rootfs-version.txt" 2>/dev/null)
-    [ -z "$_label" ] && [ -f "$LINUX_DIR/rootfs-version.txt" ] && _label=$(tr -d '\r\n' < "$LINUX_DIR/rootfs-version.txt" 2>/dev/null)
-    [ -z "$_label" ] && [ -r "$_f" ] && _label=$(grep '^PRETTY_NAME=' "$_f" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
-    [ -z "$_label" ] && _label="Ubuntu 26.04.1 LTS arm64"
-    printf '%s' "$_label"
-}
-ROOTFS_LABEL=$(get_rootfs_label "$mnt")
+OLD_MODULE=/data/adb/modules/ChrootLinux
+OLD_MNT="$LINUX_DIR/chroot-linux-ubuntu"
+STAGE_DIR="$LINUX_DIR/.rootfs_stage"
+SRC_DIR="$STAGE_DIR/payload/$rootfs_dir"
+PREVIOUS="$STAGE_DIR/previous"
 
-#创建目录
-mkdir -p $LINUX_DIR
+[ -n "${MODPATH:-}" ] && [ -d "$MODPATH" ] && [ ! -L "$MODPATH" ] || abort "! 模块路径异常"
+_bb=""
+for _c in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
+    [ -x "$_c" ] && _bb="$_c" && break
+done
+[ -n "$_bb" ] || _bb=$(command -v busybox) || abort "! 未找到 busybox"
+busybox="$_bb"
+MODULE_DIR="$MODPATH"
+. "$MODPATH/functions.sh" || abort "! 无法加载安装公共函数"
+[ ! -L "$LINUX_DIR" ] && mkdir -p "$LINUX_DIR" || abort "! Linux 目录异常"
+cl_lock || abort "! 无法取得 Linux 操作锁"
 
-# 取展示用 IP：优先局域网地址（wlan0/eth0），移动网络或无连接时回退 127.0.0.1
-get_chroot_ip() {
-    local _ip="" _dev=""
-    for _dev in wlan0 eth0; do
-        _ip=$(ip -4 addr show dev "$_dev" 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | head -1)
-        [ -n "$_ip" ] && break
-    done
-    case "$_ip" in
-        192.168.*|10.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) echo "$_ip" ;;
-        *) echo "127.0.0.1" ;;
-    esac
-}
-
-#按挂载表逆序兜底卸载（不依赖固定清单，避免漏项）
-unmount_leftover_mounts() {
-    local _base="$1"
-    local _round=0
-    [ -d "$_base" ] || return 0
-    while [ $_round -lt 5 ]; do
-        local _list
-        _list=$(awk -v p="$_base" 'index($2, p) == 1 { print length($2), $2 }' /proc/mounts \
-            | sort -rn | cut -d' ' -f2-)
-        [ -z "$_list" ] && break
-        echo "$_list" | while read -r _mp; do
-            umount -l "$_mp" 2>/dev/null || umount "$_mp" 2>/dev/null
-        done
-        _round=$((_round + 1))
-    done
-    return 0
-}
-
-#统计残留挂载数量
-leftover_mount_count() {
-    awk -v p="$1" 'index($2, p) == 1' /proc/mounts 2>/dev/null | wc -l
-}
+inst_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+inst_file() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ]; }
+inst_dir() { [ ! -L "$1" ] && [ -d "$1" ]; }
 
 # 写入/更新 chroot.conf 的 KEY=VALUE（保留其它键）
 # 密码并入 chroot.conf 后，不能再像以前那样 `echo > chroot.conf` 整体覆盖
 # 用法：conf_set PORT 31415 "$MODPATH/chroot.conf"
-conf_set() {
+inst_conf_set() {
     local _k="$1" _v="$2" _f="$3" _t
     [ -n "$_f" ] || return 1
     (umask 077; touch "$_f") || return 1
@@ -89,53 +61,6 @@ conf_set() {
     rm -f "$_t" 2>/dev/null
     return "$_status"
 }
-
-# 自动停止运行中的 chroot（重装/升级免手动 stop）
-# 策略 C：默认自动停；若存在 $LINUX_DIR/.no_auto_stop 标记则中止，保护长任务
-stop_running_chroot() {
-    local _mnt="$1" _p _root _pid _killed=0 _i=0
-    if [ -f "$LINUX_DIR/.no_auto_stop" ]; then
-        ui_print "! 检测到保护开关 $LINUX_DIR/.no_auto_stop"
-        ui_print "! 按你的要求不自动停止 chroot，安装中止"
-        ui_print "! 请先运行 /data/adb/modules/ChrootLinux/stop-chroot-linux-ubuntu.sh（或在 WebUI 点「停止」）再重装"
-        abort "! 安装中止（保护开关生效）"
-    fi
-    # 遍历 /proc/*/root，杀掉 root 指向 $_mnt 的进程；安装器自身 root 是 /，不会误伤
-    for _p in /proc/[0-9]*; do
-        _root=$(readlink "$_p/root" 2>/dev/null) || continue
-        case "$_root" in
-            "$_mnt"|"$_mnt"/*)
-                _pid=${_p##*/}
-                [ "$_pid" = "$$" ] && continue
-                [ "$_pid" = "$PPID" ] && continue
-                kill -9 "$_pid" 2>/dev/null && _killed=$((_killed + 1))
-                ;;
-        esac
-    done
-    [ "$_killed" != "0" ] && ui_print "- 已停止 $_killed 个 chroot 进程"
-    # 等进程退出、释放挂载引用（最多约 3 秒）
-    while [ $_i -lt 10 ]; do
-        [ "$(leftover_mount_count "$_mnt" | tr -d ' ')" = "0" ] && break
-        sleep 0.3 2>/dev/null || sleep 1
-        _i=$((_i + 1))
-    done
-}
-
-# ── 安装策略：升级安装只补缺失，绝不删除已有系统 ──
-#
-# 铁律：无论这次安装是否需要动到文件，动手前都必须先把 $mnt 下的绑定挂载
-# 全部卸载。rm -rf 与 cp 都会「穿透」仍然生效的挂载点，把宿主真实目录
-# （/data/data、/system、/sdcard）当成 rootfs 里的普通文件处理——
-# 上一次事故正是这样把 rootfs 掏空、并波及宿主数据。
-# 只要还有卸不掉的残留挂载，就直接中止，绝不在挂载未清的情况下继续。
-
-#选一个可用的 busybox（后面 cp 需要 -a -n 语义）
-_bb=""
-for _c in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do
-    [ -x "$_c" ] && _bb="$_c" && break
-done
-[ -z "$_bb" ] && _bb=$(command -v busybox 2>/dev/null)
-if [ -n "$_bb" ]; then _CP="$_bb cp"; else _CP="cp"; fi
 
 # ── 安装模式选择 ──
 # 音量下切换，音量上确认。ASH_STANDALONE=1 下用 /system/bin/getevent -qlc 1 读取一次按键；
@@ -168,18 +93,24 @@ zip_series() {
 # 以 os-release 为准：rootfs-version.txt 是安装器自己写的记录，
 # 旧版本曾经把「zip 的版本」误写进去，拿它判断会得到错误结论。
 sys_series() {
-    local _l=""
-    if [ -r "$mnt/etc/os-release" ]; then
-        _l=$(grep '^PRETTY_NAME=' "$mnt/etc/os-release" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
-    fi
-    [ -z "$_l" ] && [ -f "$LINUX_DIR/rootfs-version.txt" ] && _l=$(tr -d '\r\n' < "$LINUX_DIR/rootfs-version.txt" 2>/dev/null)
+    local _l
+    _l=$(actual_rootfs_label "$mnt")
+    [ -z "$_l" ] && inst_file "$LINUX_DIR/rootfs-version.txt" && _l=$(tr -d '\r\n' < "$LINUX_DIR/rootfs-version.txt")
     series_of "$_l"
 }
-# 实际装好的 rootfs 展示名（不看 zip，只看系统本身）
+# Ubuntu 的 /etc/os-release 通常是相对链接，不能在宿主上任意跟随。
 actual_rootfs_label() {
-    local _f="${1:-$mnt}/etc/os-release" _l=""
-    [ -r "$_f" ] && _l=$(grep '^PRETTY_NAME=' "$_f" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
-    printf '%s' "$_l"
+    local _r="$1" _f="$1/etc/os-release"
+    inst_dir "$_r" && inst_dir "$_r/etc" || return 1
+    if [ -L "$_f" ]; then
+        case "$(readlink "$_f")" in
+            ../usr/lib/os-release|/usr/lib/os-release) _f="$_r/usr/lib/os-release" ;;
+            *) return 1 ;;
+        esac
+        inst_dir "$_r/usr" && inst_dir "$_r/usr/lib" || return 1
+    fi
+    inst_file "$_f" || return 1
+    sed -n 's/^PRETTY_NAME=//p' "$_f" | head -1 | tr -d '"'
 }
 
 read_install_key() {
@@ -207,34 +138,36 @@ read_install_key() {
 
 choose_install_mode() {
     local _sel=0 _key _confirmed=0 _saved="" _zs _ss _cross=0
-    INSTALL_MODE="incremental"
+    local _root="$mnt"
+    INSTALL_MODE="skip"
 
     # 首次安装：没有现有 rootfs（含改名前的旧目录），没有可保留的东西，直接全新部署
-    if [ ! -d "$mnt/usr/bin" ] && [ ! -d "$LINUX_DIR/chroot-linux-ubuntu/usr/bin" ]; then
-        INSTALL_MODE="incremental"
+    inst_exists "$_root" || _root="$OLD_MNT"
+    if ! inst_exists "$_root"; then
+        INSTALL_MODE="fresh"
         ui_print "- 未检测到已有系统，执行全新安装"
         return 0
     fi
 
     # 跨大版本检测：zip 内置 rootfs 的系列 vs 已装系统系列
     _zs=$(zip_series)
-    _ss=$(sys_series)
-    if [ -n "$_zs" ] && [ -n "$_ss" ] && [ "$_zs" != "$_ss" ]; then
+    _ss=$(series_of "$(actual_rootfs_label "$_root")")
+    if [ -z "$_ss" ] || [ "$_zs" != "$_ss" ]; then
         _cross=1
         ui_print ""
-        ui_print "! 检测到跨大版本：已装 Ubuntu $_ss，本包 Ubuntu $_zs"
+        ui_print "! 系统系列不符或未知：已装 Ubuntu $_ss，本包 Ubuntu $_zs"
         ui_print "! 跨版本的「升级安装」会把两套系统文件混在一起，已禁用该选项"
         ui_print "! 只能选：重装系统（先备份旧系统）/ 仅更新模块"
     fi
 
     # 无人值守：/data/local/linux/.install-mode
-    if [ -f "$LINUX_DIR/.install-mode" ]; then
-        _saved=$(tr -d '\r\n' < "$LINUX_DIR/.install-mode" 2>/dev/null)
+    if inst_file "$LINUX_DIR/.install-mode"; then
+        _saved=$(cat "$LINUX_DIR/.install-mode" 2>/dev/null)
         case "$_saved" in
             incremental|replace|skip)
                 if [ "$_cross" = "1" ] && [ "$_saved" = "incremental" ]; then
-                    ui_print "! .install-mode=incremental 与跨版本冲突，已改为 replace"
-                    _saved="replace"
+                    ui_print "! .install-mode=incremental 与跨版本冲突，改为仅更新模块"
+                    _saved="skip"
                 fi
                 INSTALL_MODE="$_saved"
                 ui_print "- 已从 $LINUX_DIR/.install-mode 读取安装模式：$(install_mode_label "$INSTALL_MODE")"
@@ -246,11 +179,11 @@ choose_install_mode() {
     ui_print ""
     ui_print "安装模式选择："
     if [ "$_cross" = "1" ]; then
-        ui_print "  1. $(install_mode_label replace)"
-        ui_print "  2. $(install_mode_label skip)"
-        ui_print "音量下切换，音量上确认；30 秒无操作默认：$(install_mode_label replace)"
-        ui_print "> 当前：$(install_mode_label replace)"
-        INSTALL_MODE="replace"
+        ui_print "  1. $(install_mode_label skip)"
+        ui_print "  2. $(install_mode_label replace)"
+        ui_print "音量下切换，音量上确认；30 秒无操作默认：$(install_mode_label skip)"
+        ui_print "> 当前：$(install_mode_label skip)"
+        INSTALL_MODE="skip"
     else
         ui_print "  1. $(install_mode_label incremental)"
         ui_print "  2. $(install_mode_label replace)"
@@ -267,8 +200,8 @@ choose_install_mode() {
                 if [ "$_cross" = "1" ]; then
                     _sel=$(( (_sel + 1) % 2 ))
                     case $_sel in
-                        0) INSTALL_MODE="replace" ;;
-                        1) INSTALL_MODE="skip" ;;
+                        0) INSTALL_MODE="skip" ;;
+                        1) INSTALL_MODE="replace" ;;
                     esac
                 else
                     _sel=$(( (_sel + 1) % 3 ))
@@ -288,9 +221,9 @@ choose_install_mode() {
                 ;;
         esac
     done
-    # 超时/无按键：跨版本默认重装，同版本默认增量
+    # 超时/无按键：跨版本默认仅更新模块，同版本默认增量
     if [ "$_confirmed" != "1" ]; then
-        if [ "$_cross" = "1" ]; then INSTALL_MODE="replace"; else INSTALL_MODE="incremental"; fi
+        if [ "$_cross" = "1" ]; then INSTALL_MODE="skip"; else INSTALL_MODE="incremental"; fi
     fi
     ui_print "- 已选择：$(install_mode_label "$INSTALL_MODE")"
     if [ "$INSTALL_MODE" = "replace" ]; then
@@ -302,11 +235,11 @@ choose_install_mode() {
 # 流式输出：备份要跑几分钟，若等结束再一次性打印，安装界面会像卡死。
 # 这里后台跑 + 轮询日志新增行，边跑边 ui_print（含脚本自己打的百分比进度）。
 run_rootfs_bak() {
-    local _log="$LINUX_DIR/.rootfs-bak.log"
+    local _log="$STAGE_DIR/backup.log"
     local _line _rc _pid _n=0 _new
     : > "$_log" 2>/dev/null || return 1
     # 用 sh 拉起：安装器解压 zip 不保留执行位（全 644），不能依赖 x 位
-    sh "$MODPATH/rootfs-bak.sh" "$@" > "$_log" 2>&1 &
+    sh "$MODPATH/rootfs-bak.sh" backup:replace > "$_log" 2>&1 &
     _pid=$!
     while kill -0 "$_pid" 2>/dev/null; do
         _new=$(sed -n "$((_n + 1)),\$p" "$_log" 2>/dev/null)
@@ -326,352 +259,367 @@ run_rootfs_bak() {
     return "$_rc"
 }
 
-choose_install_mode
-OLD_MODULE=/data/adb/modules/ChrootLinux
-_cl_existing=0
-
-if [ "$INSTALL_MODE" != "skip" ]; then
-# ── 旧目录名兼容：chroot-linux-ubuntu → ubuntu ──
-OLD_MNT="$LINUX_DIR/chroot-linux-ubuntu"
-if [ -d "$OLD_MNT" ]; then
-    if [ -d "$mnt" ]; then
-        ui_print "! 旧目录与新目录同时存在，请手动确认后删除其一："
-        ui_print "    $OLD_MNT"
-        ui_print "    $mnt"
-        abort "! 安装中止"
-    fi
-    _old_left=$(leftover_mount_count "$OLD_MNT" | tr -d ' ')
-    if [ "$_old_left" != "0" ]; then
-        ui_print "- 旧目录 $OLD_MNT 有 $_old_left 个挂载点，自动停止并卸载..."
-        stop_running_chroot "$OLD_MNT"
-        unmount_leftover_mounts "$OLD_MNT"
-        _old_left=$(leftover_mount_count "$OLD_MNT" | tr -d ' ')
-    fi
-    if [ "$_old_left" != "0" ]; then
-        ui_print "! 旧目录 $OLD_MNT 还有 $_old_left 个挂载点卸不掉"
-        abort "! 安装中止（请先运行 /data/adb/modules/ChrootLinux/stop-chroot-linux-ubuntu.sh）"
-    fi
-    if mv "$OLD_MNT" "$mnt" 2>/dev/null; then
-        ui_print "- 已把旧目录 chroot-linux-ubuntu 改名为 ubuntu"
+# 不允许根目录本身被覆盖；只停正式/旧版目标，绝不对暂存目录派发信号。
+inst_stop() {
+    local mnt="$1" _left _p
+    inst_dir "$mnt" || return 1
+    _left=$(leftover_mount_count "$mnt") || return 1
+    case "$_left" in ''|*[!0-9]*) return 1 ;; esac
+    # 部分旧版卸载器按字符串前缀匹配。遇到同名前缀的兄弟挂载也拒绝操作。
+    awk -v p="$mnt" 'index($5,p)==1 && index($5,p "/")!=1 {bad=1}
+        END {exit (!NR || bad)}' /proc/self/mountinfo || return 1
+    if inst_exists "$LINUX_DIR/.no_auto_stop"; then
+        [ "$_left" = 0 ] || return 1
     else
-        abort "! 旧目录改名失败，请检查权限"
+        kill_chroot_pids || return 1
+        chroot_power off || :
     fi
-fi
-
-for _d in "$mnt" "$LINUX_DIR/$rootfs_dir" "$LINUX_DIR/.rootfs_stage"; do
-    [ -d "$_d" ] || continue
-    _left=$(leftover_mount_count "$_d" | tr -d ' ')
-    # 有残留挂载 → 先自动停掉运行中的 chroot 再卸载（方案 C，受 .no_auto_stop 保护）
-    if [ "$_left" != "0" ]; then
-        stop_running_chroot "$_d"
-        unmount_leftover_mounts "$_d"
-        _left=$(leftover_mount_count "$_d" | tr -d ' ')
-    fi
-    if [ "$_left" != "0" ]; then
-        ui_print "! $_d 下仍有 $_left 个挂载点卸不掉"
-        ui_print "! 挂载未清时做任何文件操作都会破坏宿主数据，安装中止"
-        abort "! 安装中止（请先运行 /data/adb/modules/ChrootLinux/stop-chroot-linux-ubuntu.sh）"
-    fi
-done
-ui_print "- 挂载检查通过，无残留"
-
-if [ "$INSTALL_MODE" = "replace" ] && [ -d "$mnt/usr/bin" ]; then
-    if ! run_rootfs_bak backup; then
-        abort "! 旧 rootfs 备份失败，安装中止"
-    fi
-    rm -rf "$mnt"
-fi
-
-#解压到暂存目录（不直接铺进 $mnt，避免中途失败留下半成品）
-ui_print "- 正在解压 rootfs 到暂存目录..."
-STAGE_DIR="$LINUX_DIR/.rootfs_stage"
-rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR"
-if [ -n "$_bb" ]; then
-    "$_bb" tar -xf "$MODPATH/$tar_name.tar.gz" -C "$STAGE_DIR"
-else
-    tar -xf "$MODPATH/$tar_name.tar.gz" -C "$STAGE_DIR"
-fi
-if [ $? -ne 0 ] || [ ! -d "$STAGE_DIR/$rootfs_dir/usr/bin" ]; then
-    rm -rf "$STAGE_DIR"
-    ui_print "! rootfs 解压失败或结构异常"
-    abort "! 安装中止"
-fi
-SRC_DIR="$STAGE_DIR/$rootfs_dir"
-
-if [ -d "$mnt/usr/bin" ]; then
-    _cl_existing=1
-    # ═══ 增量安装 ═══
-    # 已存在系统：只补齐缺失的文件，已存在的一律保留。
-    # 用户数据、软件配置、apt 装过的包、SSH 密钥全在这里，绝不能覆盖。
-    ui_print "- 检测到已有系统，升级安装（只补缺失文件，保留现有内容）"
-
-    # 单遍受控合并。
-    # 【注意】不能用 cp -n：busybox 与 toybox 的 no-clobber 都是退化实现，
-    # 会把「不存在的文件」也一并跳过，等于什么都没装（已实测验证）。
-    # 所以这里逐项判断：目录/链接缺失就补，文件仅在缺失或为 0 字节时补。
-    _restored=0
-    _kept=0
-    while IFS= read -r _rel; do
-        [ -z "$_rel" ] && continue
-        _rel=${_rel#./}
-        _src="$SRC_DIR/$_rel"
-        _dst="$mnt/$_rel"
-        if [ -L "$_src" ]; then
-            # 符号链接（如 /lib -> usr/lib）丢失就补回
-            if [ ! -e "$_dst" ] && [ ! -L "$_dst" ]; then
-                mkdir -p "$(dirname "$_dst")" 2>/dev/null
-                ln -s "$(readlink "$_src")" "$_dst" 2>/dev/null && _restored=$((_restored+1))
-            fi
-        elif [ -d "$_src" ]; then
-            if [ ! -d "$_dst" ]; then
-                mkdir -p "$_dst" 2>/dev/null && _restored=$((_restored+1))
-            fi
-        elif [ -f "$_src" ]; then
-            # 已有非空文件 → 保留不动
-            if [ -f "$_dst" ] && [ -s "$_dst" ]; then
-                _kept=$((_kept+1))
-                continue
-            fi
-            # 缺失，或存在但为 0 字节（上次删除留下的残骸）→ 补回
-            mkdir -p "$(dirname "$_dst")" 2>/dev/null
-            if $_CP -a "$_src" "$_dst" 2>/dev/null; then
-                _restored=$((_restored+1))
-            fi
-        fi
-    done <<EOF
-$(cd "$SRC_DIR" 2>/dev/null && find . \( -type f -o -type l -o -type d \) 2>/dev/null)
-EOF
-    ui_print "- 升级安装完成：补齐 $_restored 项，保留 $_kept 项"
-
-    _ok=0
-    for _c in usr/bin/bash usr/bin/apt usr/bin/dpkg usr/sbin/sshd; do
-        [ -e "$mnt/$_c" ] && _ok=$((_ok+1))
+    for _p in /proc/[0-9]*/root; do
+        [ "$(readlink "$_p" 2>/dev/null)" != "$mnt" ] || return 1
     done
-    ui_print "- 基础组件自检：$_ok/4 就位"
-else
-    # ═══ 全新安装 ═══
-    ui_print "- 未检测到已有系统，执行全新安装..."
-    if [ -e "$mnt" ]; then
-        # 删除前最后再确认一次：挂载必须已清空
-        _left=$(leftover_mount_count "$mnt")
-        if [ "$_left" != "0" ]; then
-            rm -rf "$STAGE_DIR"
-            ui_print "! $mnt 下仍有 $_left 个挂载点，拒绝删除"
-            abort "! 安装中止"
-        fi
-        rm -rf "$mnt"
+    if [ "$_left" != 0 ]; then
+        cl_stop_instance "$mnt" || return 1
     fi
-    mv "$SRC_DIR" "$mnt"
-    if [ ! -d "$mnt/usr/bin" ]; then
-        rm -rf "$STAGE_DIR"
-        ui_print "! rootfs 部署失败"
-        abort "! 安装中止"
-    fi
-fi
+    cl_tree_clear "$mnt" && cl_root_valid "$mnt"
+}
 
-rm -rf "$STAGE_DIR"
-rm -f "$MODPATH/$tar_name.tar.gz"
-
-# 部署完成：按实际装好的系统重算展示版本。
-# 增量安装时系统仍是旧版本，不能拿 zip 里的标签冒充（会把 24 系统标成 26）。
-_actual_label=$(actual_rootfs_label "$mnt")
-[ -n "$_actual_label" ] && ROOTFS_LABEL="$_actual_label"
-
-# ── 用户持久区初始化（rootfs 之外，升级不丢）──
-# 布局：$LINUX_DIR/{root_home,workspace,usr_local,opt,etc_ssh}
-ui_print "- 初始化用户持久区..."
-mkdir -p "$LINUX_DIR/root_home" "$LINUX_DIR/workspace" "$LINUX_DIR/usr_local" "$LINUX_DIR/opt" "$LINUX_DIR/etc_ssh" 2>/dev/null
-
-# /root：持久区为空时，把现有 rootfs 的 /root 整体搬过去
-if [ -z "$(ls -A "$LINUX_DIR/root_home" 2>/dev/null)" ] && [ -d "$mnt/root" ]; then
-    cp -a "$mnt/root/." "$LINUX_DIR/root_home/" 2>/dev/null
-    ui_print "- 已把 /root 迁移到持久区"
-fi
-
-# /usr/local：持久区为空时复制骨架
-if [ -z "$(ls -A "$LINUX_DIR/usr_local" 2>/dev/null)" ] && [ -d "$mnt/usr/local" ]; then
-    cp -a "$mnt/usr/local/." "$LINUX_DIR/usr_local/" 2>/dev/null
-fi
-
-
-#入口脚本不再往 /sdcard 拷：KernelSU / APatch 直接用模块卡片的 WebUI 控制，
-#Magisk 用户走模块目录里的同名脚本（/data/adb/modules/ChrootLinux/start-*.sh）。
-#顺手清掉旧版本留在 sdcard 上的那几个文件（含两套命名）。
-#清两套命名：老版本用 $tar_name（start-chroot-linux-ubuntu.sh），新版用 $rootfs_name（start-ubuntu.sh）
-rm -f /sdcard/functions.sh \
-      /sdcard/start-$rootfs_name.sh /sdcard/stop-$rootfs_name.sh \
-      /sdcard/start-$tar_name.sh /sdcard/stop-$tar_name.sh 2>/dev/null
-
-#复制 set.sh 到 rootfs 内部
-cp $MODPATH/set.sh $mnt/usr/bin/
-
-#检测busybox
-busybox=""
-for bb in /data/adb/magisk/busybox /data/adb/ksu/bin/busybox /data/adb/ap/bin/busybox; do
-    [ -x "$bb" ] && busybox="$bb" && break
-done
-[ -z "$busybox" ] && busybox=$(command -v busybox 2>/dev/null)
-if [ -z "$busybox" ]; then
-    ui_print "! 未找到 busybox，跳过 SFTP 预装"
-else
-    ui_print "- 正在预装 openssh-server (含 SFTP)..."
-
-    #挂载必要的虚拟文件系统
-    mkdir -p $mnt/dev $mnt/proc $mnt/sys $mnt/run
-    $busybox mountpoint -q $mnt/dev 2>/dev/null || $busybox mount -t tmpfs tmpfs $mnt/dev
-    for devnode in "null c 1 3" "zero c 1 5" "random c 1 8" "urandom c 1 9" "tty c 5 0"; do
-        set -- $devnode
-        [ ! -e "$mnt/dev/$1" ] && mknod "$mnt/dev/$1" $2 $3 $4 2>/dev/null
+# 检查本次确实新增了一个可读、CRC 正常且含完整基础结构的备份。
+# 不依据面向用户的日志文本做判断；备份子进程继承父进程的锁令牌。
+inst_backup() {
+    local _f _new=""
+    [ ! -L "$BAK_DIR" ] && mkdir -p "$BAK_DIR" && cl_tree_clear "$BAK_DIR" || return 1
+    mkdir "$STAGE_DIR/before" || return 1
+    for _f in "$BAK_DIR"/ubuntu-*.tar.gz; do
+        inst_exists "$_f" || continue
+        inst_file "$_f" && mkdir "$STAGE_DIR/before/${_f##*/}" || return 1
     done
-    chmod 666 $mnt/dev/null $mnt/dev/zero $mnt/dev/random $mnt/dev/urandom $mnt/dev/tty 2>/dev/null
-    mkdir -p $mnt/dev/pts
-    $busybox mountpoint -q $mnt/dev/pts 2>/dev/null || $busybox mount -t devpts devpts $mnt/dev/pts
-    $busybox mountpoint -q $mnt/proc 2>/dev/null || $busybox mount -t proc proc $mnt/proc
-    $busybox mountpoint -q $mnt/sys 2>/dev/null || $busybox mount -t sysfs sys $mnt/sys
-    $busybox mountpoint -q $mnt/run 2>/dev/null || $busybox mount -t tmpfs tmpfs $mnt/run
+    cl_tree_clear "$mnt" && cl_root_valid "$mnt" && run_rootfs_bak || return 1
+    cl_tree_clear "$BAK_DIR" || return 1
+    for _f in "$BAK_DIR"/ubuntu-*.tar.gz; do
+        [ ! -d "$STAGE_DIR/before/${_f##*/}" ] || continue
+        [ -z "$_new" ] && inst_file "$_f" || return 1
+        _new="$_f"
+    done
+    # backup:replace 在发布前已做 gunzip -t 和 tar 成员检查，避免大系统重复解压。
+    [ -n "$_new" ] && inst_file "$_new.version"
+}
 
-    # 安装时也遵循启动脚本的初始化规则，不覆盖用户配置。
-    ( MODULE_DIR="$MODPATH"; . "$MODPATH/functions.sh" && prepare_guest_defaults ) || ui_print "! 请检查 hosts、DNS 和 profile.d"
-
-    #安装openssh-server
-    # 关键：必须清掉继承自 Android 的 TMPDIR/TEMP —— 它们指向
-    # /data/user/0/<pkg>/cache，chroot 内根本不存在，会让 dpkg postinst
-    # 里的 mktemp 直接失败，于是 openssh-server 停在 half-configured、
-    # /etc/ssh/sshd_config 永远不会生成，SSH 就再也起不来。
-    # 同时用 env -i 断掉其他宿主环境变量，只传必要项。
-    mkdir -p $mnt/tmp
-    chmod 1777 $mnt/tmp 2>/dev/null
-    # Ubuntu 26.04.1 rootfs 已在 CI 里预装 openssh-server；
-    # 只有老 rootfs 或缺 sshd 时才现场 apt 安装，避免每次安装都强依赖网络。
-    if [ ! -x "$mnt/usr/sbin/sshd" ]; then
-        $busybox chroot $mnt /usr/bin/env -i \
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
-            DEBIAN_FRONTEND=noninteractive \
-            /bin/sh -c "mkdir -p /tmp && chmod 1777 /tmp && apt-get update && apt-get install -y openssh-server && dpkg --configure -a"
+# 仅接受可明确辨认的原连接配置，绝不在增量模式下重置端口、账号或认证策略。
+inst_keep_config() {
+    local _cf="$OLD_MODULE/chroot.conf" _legacy="$OLD_MODULE/chroot-password.txt" _pw
+    inst_file "$_cf" && [ ! -L "$MODPATH/chroot.conf" ] || return 1
+    awk '
+        /^[[:space:]]*(#|$)/ {next}
+        !/^[A-Za-z_][A-Za-z0-9_]*=/ {bad=1}
+        /^PORT=/ {ports++}
+        /^USER=/ {if (++users>1 || $0!="USER=root") bad=1}
+        /^PASS=/ {if (++passwords>1 || $0=="PASS=") bad=1}
+        END {exit (bad || ports!=1)}' "$_cf" || return 1
+    CHROOT_PORT=$(sed -n 's/^PORT=//p' "$_cf") || return 1
+    valid_ssh_port "$CHROOT_PORT" || return 1
+    if [ "$MODPATH" != "$OLD_MODULE" ]; then
+        (umask 077; cp "$_cf" "$MODPATH/chroot.conf") || return 1
     fi
-
-    #postinst 可能因临时原因中断，补一次 configure 兜底
-    if [ ! -f "$mnt/etc/ssh/sshd_config" ]; then
-        $busybox chroot $mnt /usr/bin/env -i \
-            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
-            DEBIAN_FRONTEND=noninteractive \
-            /bin/sh -c "dpkg --configure -a" 2>/dev/null
+    if inst_file "$_legacy" && ! grep -q '^PASS=' "$_cf"; then
+        _pw=$(tr -d ' \r\n' < "$_legacy") || return 1
+        [ -n "$_pw" ] && inst_conf_set PASS "$_pw" "$MODPATH/chroot.conf" || return 1
     fi
+    chmod 600 "$MODPATH/chroot.conf"
+}
 
-    #检查安装结果，失败则不再继续配置
-    if [ ! -x "$mnt/usr/sbin/sshd" ]; then
-        ui_print "! openssh-server 安装失败（可能未联网）"
-        ui_print "! 启动 chroot 后手动执行 set.sh 即可补齐"
+inst_layout() {
+    local _r="$1" _d
+    cl_tree_clear "$_r" && cl_root_valid "$_r" || return 1
+    for _d in usr usr/bin usr/sbin etc etc/ssh; do inst_dir "$_r/$_d" || return 1; done
+    for _d in usr/bin/apt usr/bin/dpkg usr/bin/ssh-keygen usr/sbin/sshd; do
+        inst_file "$_r/$_d" && [ -x "$_r/$_d" ] || return 1
+    done
+    inst_file "$_r/etc/ssh/sshd_config" && inst_file "$_r/etc/passwd" && inst_file "$_r/etc/shadow" &&
+        grep -q '^root:[^:]*:0:' "$_r/etc/passwd" && grep -q '^root:[^:][^:]*:' "$_r/etc/shadow"
+}
+
+# 仅为离线初始化挂载两个私有 tmpfs，不绑定宿主 /dev、/proc、/sys。
+# 始终在子 shell 中卸载；挂载/卸载失败都禁止切换、禁止递归删除。
+inst_offline() (
+    local mnt="$1" _action="$2" _dev=0 _run=0 _node
+    inst_layout "$mnt" || exit 1
+    for _node in dev run tmp; do
+        [ ! -L "$mnt/$_node" ] && mkdir -p "$mnt/$_node" || exit 1
+    done
+    trap '_rc=$?; trap - EXIT HUP INT TERM
+        if [ "$_run" = 1 ]; then "$busybox" umount "$mnt/run" || _rc=1; fi
+        if [ "$_dev" = 1 ]; then "$busybox" umount "$mnt/dev" || _rc=1; fi
+        cl_tree_clear "$mnt" || _rc=1
+        exit "$_rc"' EXIT
+    trap 'exit 1' HUP INT TERM
+    "$busybox" mount -t tmpfs -o nosuid,noexec,mode=755 tmpfs "$mnt/dev" || exit 1
+    _dev=1
+    "$busybox" mount -t tmpfs -o nosuid,noexec,nodev,mode=755 tmpfs "$mnt/run" || exit 1
+    _run=1
+    "$busybox" mountpoint -q "$mnt/dev" && "$busybox" mountpoint -q "$mnt/run" || exit 1
+    for _node in 'null 1 3' 'zero 1 5' 'random 1 8' 'urandom 1 9' 'tty 5 0'; do
+        set -- $_node
+        "$busybox" mknod -m 666 "$mnt/dev/$1" c "$2" "$3" || exit 1
+    done
+    mkdir -m 755 "$mnt/run/sshd" || exit 1
+    if [ "$_action" = prepare ]; then
+        inst_keys || exit 1
+        if [ "$INSTALL_MODE" != incremental ]; then
+            chmod 1777 "$mnt/tmp" && inst_new_login || exit 1
+        fi
+    fi
+    guest_exec /usr/sbin/sshd -t -p "$CHROOT_PORT" || exit 1
+    exit 0
+)
+
+inst_new_login() {
+    local _pw _cfg="$mnt/etc/ssh/sshd_config" _cf="$STAGE_DIR/chroot.conf"
+    sed -i -e "s/^#*Port .*/Port $CHROOT_PORT/" \
+        -e 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' \
+        -e 's/^#*PermitRootLogin .*/PermitRootLogin yes/' "$_cfg" || return 1
+    if ! grep -qE '^Subsystem[[:space:]]+sftp' "$_cfg"; then
+        echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> "$_cfg" || return 1
+    fi
+    _pw=$("$busybox" head -c 512 /dev/urandom | "$busybox" tr -dc 'A-Za-z0-9' | "$busybox" head -c 12)
+    [ "${#_pw}" = 12 ] && printf 'root:%s\n' "$_pw" | guest_exec /usr/sbin/chpasswd || return 1
+    inst_conf_set USER root "$_cf" && inst_conf_set PASS "$_pw" "$_cf" && chmod 600 "$_cf"
+}
+
+# 安装包内可能带有 CI 生成的私钥。先清空整组，再按算法逐把恢复或本机生成。
+# 只接受 root 独占的普通单链接私钥，绝不信任外部 .pub；从私钥重新导出验证。
+inst_keys() {
+    local _dir="$mnt/etc/ssh" _store="$LINUX_DIR/etc_ssh" _k _f _saved _rc
+    cl_tree_clear "$_store" && inst_dir "$_dir" || return 1
+    for _f in "$_dir"/ssh_host_*; do
+        inst_exists "$_f" || continue
+        [ ! -d "$_f" ] || return 1
+        _saved="$_store/${_f##*/}"
+        if [ "${_f%_key}" != "$_f" ] && inst_file "$_f" && inst_file "$_saved"; then
+            "$busybox" cmp -s "$_f" "$_saved"; _rc=$?
+            [ "$_rc" = 1 ] || { ui_print "! 持久密钥与包内密钥重复或不可核验，拒绝使用"; return 1; }
+        fi
+        rm -f "$_f" || return 1
+    done
+    for _k in $INST_KEYS; do
+        _saved="$_store/$_k"
+        cl_runner_pub "$_saved.pub" && continue
+        inst_exists "$_saved" || continue
+        inst_file "$_saved" || return 1
+        case "$("$busybox" stat -c '%u:%a:%h' "$_saved")" in 0:400:1|0:600:1) ;; *) return 1 ;; esac
+        (umask 077; cp "$_saved" "$_dir/$_k") || return 1
+    done
+    guest_exec /usr/bin/ssh-keygen -A || return 1
+    for _k in $INST_KEYS; do
+        _f="$_dir/$_k"
+        inst_file "$_f" && chmod 600 "$_f" && [ ! -L "$_f.pub" ] || return 1
+        guest_exec /usr/bin/ssh-keygen -y -P '' -f "/etc/ssh/$_k" > "$_f.pub" || return 1
+        inst_file "$_f.pub" || return 1
+        if ! inst_exists "$_store/$_k" || cl_runner_pub "$_store/$_k.pub"; then
+            (umask 077; cp "$_f" "$STAGE_DIR/$_k") &&
+                mv -f "$STAGE_DIR/$_k" "$_store/$_k" || return 1
+        fi
+        [ ! -L "$_store/$_k.pub" ] && [ ! -d "$_store/$_k.pub" ] || return 1
+        cp "$_f.pub" "$STAGE_DIR/$_k.pub" && mv -f "$STAGE_DIR/$_k.pub" "$_store/$_k.pub" || return 1
+    done
+}
+
+# 增量只补 /usr 的发行版文件，绝不合并 etc、dpkg 数据库、用户目录或覆盖空文件。
+# 不跟随旧目录中的链接；按缺失子树记账。失败时逆向移回暂存区。
+inst_fill() {
+    local _rel="$1" _src _dst _name
+    for _src in "$SRC_DIR/$_rel"/* "$SRC_DIR/$_rel"/.[!.]* "$SRC_DIR/$_rel"/..?*; do
+        inst_exists "$_src" || continue
+        _name="$_rel/${_src##*/}"
+        _dst="$mnt/$_name"
+        case "$_name" in usr/local|usr/bin/set.sh) continue ;; *'
+'*) return 1 ;; esac
+        if ! inst_exists "$_dst"; then
+            printf '%s\n' "$_name" >> "$STAGE_DIR/added" && mv "$_src" "$_dst" || return 1
+        elif inst_dir "$_src" && inst_dir "$_dst"; then
+            inst_fill "$_name" || return 1
+        fi
+    done
+    return 0
+}
+
+inst_increment() {
+    local _rel _dst _src
+    inst_layout "$mnt" && mkdir "$STAGE_DIR/saved" || return 1
+    _merging=1
+    for _rel in $INST_FILES; do
+        _dst="$mnt/$_rel"; _src="$SRC_DIR/$_rel"
+        inst_file "$_src" || return 1
+        if inst_exists "$_dst"; then
+            [ ! -L "$_dst" ] && [ -f "$_dst" ] && mv "$_dst" "$STAGE_DIR/saved/${_rel##*/}" || return 1
+        fi
+        mv "$_src" "$_dst" || return 1
+    done
+    inst_fill usr && cl_tree_clear "$mnt" && inst_offline "$mnt" check || return 1
+    cl_tree_clear "$mnt" && cl_migrate_apt "$mnt" && prepare_guest_defaults
+}
+
+inst_undo_merge() {
+    local _rel _saved
+    if [ -f "$STAGE_DIR/added" ]; then
+        while IFS= read -r _rel; do
+            case "$_rel" in usr/*) ;; *) return 1 ;; esac
+            inst_exists "$SRC_DIR/$_rel" || mv "$mnt/$_rel" "$SRC_DIR/$_rel" || return 1
+        done < "$STAGE_DIR/added"
+    fi
+    for _rel in $INST_FILES; do
+        _saved="$STAGE_DIR/saved/${_rel##*/}"
+        inst_exists "$SRC_DIR/$_rel" || mv "$mnt/$_rel" "$SRC_DIR/$_rel" || return 1
+        if inst_exists "$_saved"; then
+            ! inst_exists "$mnt/$_rel" && mv "$_saved" "$mnt/$_rel" || return 1
+        fi
+    done
+    return 0
+}
+
+# 仅撤销本次事务的改名。任何路径不可信时宁可保留现场，也不递归删除。
+inst_restore() {
+    cl_tree_clear "$STAGE_DIR" || return 1
+    if [ "$_switching" = 0 ] && [ "$_merging" = 0 ] && [ "$_legacy" = 0 ] && ! inst_exists "$PREVIOUS"; then return 0; fi
+    if inst_exists "$mnt"; then
+        cl_tree_clear "$mnt" || return 1
+        if [ "$_switching" = 1 ] && ! inst_exists "$SRC_DIR"; then
+            [ "$("$busybox" stat -c '%d:%i' "$mnt")" = "$_new_id" ] && mv "$mnt" "$SRC_DIR" || return 1
+        fi
+    fi
+    if inst_exists "$PREVIOUS"; then
+        ! inst_exists "$mnt" && cl_tree_clear "$PREVIOUS" && cl_root_valid "$PREVIOUS" &&
+            mv "$PREVIOUS" "$mnt" && cl_root_valid "$mnt" || return 1
+    fi
+    if [ "$_merging" = 1 ]; then inst_undo_merge || return 1; fi
+    if [ "$_legacy" = 1 ] && ! inst_exists "$OLD_MNT"; then
+        cl_tree_clear "$mnt" && cl_root_valid "$mnt" && mv "$mnt" "$OLD_MNT" || return 1
+    fi
+    return 0
+}
+
+inst_finish() {
+    if [ "$_committed" != 1 ] && ! inst_restore; then
+        ui_print "! 无法安全回退，保留 $STAGE_DIR（原系统如已移出在 previous），请手动恢复"
+        return 1
+    fi
+    cl_tree_clear "$STAGE_DIR" && cl_remove_tree "$STAGE_DIR" || ui_print "! 请检查暂存目录：$STAGE_DIR"
+}
+
+inst_install() (
+    local _legacy=0 _switching=0 _committed=0 _merging=0 _new_id _old="$mnt" _d _k _series _label _contents _src
+    local INST_KEYS='ssh_host_ed25519_key ssh_host_rsa_key ssh_host_ecdsa_key' INST_FILES='usr/bin/set.sh'
+    for _k in $INST_KEYS; do INST_FILES="$INST_FILES etc/ssh/$_k etc/ssh/$_k.pub"; done
+    if inst_exists "$OLD_MNT"; then
+        ! inst_exists "$mnt" || { ui_print '! 新旧目录同时存在，请先人工确认'; exit 1; }
+        _old="$OLD_MNT"
+    fi
+    case "$INSTALL_MODE" in fresh|incremental|replace) ;; *) exit 1 ;; esac
+    if [ "$INSTALL_MODE" = fresh ]; then
+        ! inst_exists "$_old" || exit 1
     else
-        # 增量安装只恢复模块元数据，不重置系统密码和 SSH 认证策略。
-        if [ "$_cl_existing" = 1 ]; then
-            if [ -s "$OLD_MODULE/chroot.conf" ] && [ "$OLD_MODULE" != "$MODPATH" ]; then
-                cp -p "$OLD_MODULE/chroot.conf" "$MODPATH/chroot.conf" || abort "! 无法保留 SSH 连接配置"
-            fi
-            CHROOT_PORT=$(MODULE_DIR="$MODPATH"; . "$MODPATH/functions.sh" && chroot_port_ensure) || abort "! 无法获取 SSH 端口"
+        inst_dir "$_old" && cl_root_valid "$_old" || { ui_print '! 原系统结构异常，拒绝替换'; exit 1; }
+    fi
+    [ ! -L "$MODPATH/chroot.conf" ] && [ ! -d "$MODPATH/chroot.conf" ] || exit 1
+    if [ "$INSTALL_MODE" = incremental ]; then
+        inst_keep_config || { ui_print '! 原连接配置缺失或损坏，拒绝增量安装'; exit 1; }
+    fi
+    # 固定名称 + 排他创建：断电或上轮回退未完成时绝不覆盖救援副本。
+    mkdir -m 700 "$STAGE_DIR" || { ui_print "! 无法创建 $STAGE_DIR，请检查是否有未完成的安装"; exit 1; }
+    trap '_rc=$?; trap - EXIT HUP INT TERM; inst_finish || _rc=1; exit "$_rc"' EXIT
+    trap 'exit 1' HUP INT TERM
+    cl_tree_clear "$STAGE_DIR" && mkdir "$STAGE_DIR/payload" || exit 1
+    ui_print '- 正在解压并校验暂存系统...'
+    inst_file "$MODPATH/$tar_name.tar.gz" &&
+        "$busybox" gunzip -t < "$MODPATH/$tar_name.tar.gz" &&
+        "$busybox" tar -xzf "$MODPATH/$tar_name.tar.gz" -C "$STAGE_DIR/payload" &&
+        cl_tree_clear "$STAGE_DIR" && inst_layout "$SRC_DIR" || { ui_print '! 安装包解压或结构校验失败'; exit 1; }
+    _series=$(series_of "$(actual_rootfs_label "$SRC_DIR")")
+    [ -n "$_series" ] && [ "$_series" = "$(zip_series)" ] || { ui_print '! 安装包版本不符'; exit 1; }
+    if [ "$INSTALL_MODE" = incremental ]; then
+        [ "$_series" = "$(series_of "$(actual_rootfs_label "$_old")")" ] || exit 1
+    else
+        (umask 077; : > "$STAGE_DIR/chroot.conf") || exit 1
+        CHROOT_PORT=$(MODULE_DIR="$STAGE_DIR"; chroot_port_ensure) || exit 1
+    fi
+    [ ! -L "$SRC_DIR/usr/bin/set.sh" ] && [ ! -d "$SRC_DIR/usr/bin/set.sh" ] &&
+        cp "$MODPATH/set.sh" "$SRC_DIR/usr/bin/set.sh" && chmod 755 "$SRC_DIR/usr/bin/set.sh" || exit 1
+    cl_migrate_apt "$SRC_DIR" && (mnt="$SRC_DIR"; prepare_guest_defaults) || exit 1
+    if [ "$INSTALL_MODE" != fresh ]; then
+        inst_stop "$_old" || { ui_print '! 保护开关生效、停止失败或挂载状态异常'; exit 1; }
+        if [ "$INSTALL_MODE" = incremental ]; then
+            inst_layout "$_old" && [ "$_series" = "$(series_of "$(actual_rootfs_label "$_old")")" ] || exit 1
+        fi
+    fi
+    for _d in root_home workspace usr_local opt etc_ssh; do
+        [ ! -L "$LINUX_DIR/$_d" ] || exit 1
+        if [ "$_d" = etc_ssh ]; then
+            (umask 077; mkdir -p "$LINUX_DIR/$_d") || exit 1
         else
-            #随机 SSH 端口（20000-59999），避开常见服务端口；被占用则重试
-            CHROOT_PORT=""
-            _try=0
-            while [ $_try -lt 8 ]; do
-                _raw=$($busybox od -An -N2 -tu2 /dev/urandom 2>/dev/null | $busybox tr -d ' \n')
-                case "$_raw" in ''|*[!0-9]*) _raw=$(( $(date +%s) % 40000 )) ;; esac
-                CHROOT_PORT=$(( _raw % 40000 + 20000 ))
-                $busybox netstat -tln 2>/dev/null | $busybox grep -q ":$CHROOT_PORT " || break
-                _try=$((_try + 1))
-            done
-            [ -z "$CHROOT_PORT" ] && CHROOT_PORT=$(( $(date +%s) % 40000 + 20000 ))
-            (umask 077; : > "$MODPATH/chroot.conf") || abort "! 无法创建连接配置"
-            conf_set PORT "$CHROOT_PORT" "$MODPATH/chroot.conf"
-            conf_set USER root "$MODPATH/chroot.conf"
-
-            #配置sshd
-            if [ -f "$mnt/etc/ssh/sshd_config" ]; then
-                sed -i "s/^#*Port .*/Port $CHROOT_PORT/" $mnt/etc/ssh/sshd_config
-                sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' $mnt/etc/ssh/sshd_config
-                sed -i 's/^#*PermitRootLogin .*/PermitRootLogin yes/' $mnt/etc/ssh/sshd_config
-                # sftp 子系统：Ubuntu 26.04.1 默认已带，缺失时补上，重复时去重（重复定义会让 sshd 拒绝启动）
-                # 注意 toybox grep 的 BRE 不支持 \+，必须用 grep -E，否则永远判成「缺失」重复追加
-                if grep -qE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config; then
-                    if [ "$(grep -cE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config)" -gt 1 ]; then
-                        awk '/^Subsystem[[:space:]]+sftp/ { if (seen++) next } { print }' \
-                            $mnt/etc/ssh/sshd_config > $mnt/etc/ssh/sshd_config.new \
-                            && mv $mnt/etc/ssh/sshd_config.new $mnt/etc/ssh/sshd_config
-                    fi
-                else
-                    echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> $mnt/etc/ssh/sshd_config
-                fi
-            fi
-
-            #生成随机root密码（不再使用弱密码 root/root）
-            ROOT_PW=$($busybox cat /dev/urandom | $busybox tr -dc 'A-Za-z0-9' | $busybox head -c 12)
-            [ "${#ROOT_PW}" = 12 ] || abort "! 无法生成随机密码"
-            printf 'root:%s\n' "$ROOT_PW" | "$busybox" chroot "$mnt" /usr/bin/env -i \
-                PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp \
-                /usr/sbin/chpasswd || abort "! 无法设置初始密码"
-
-            #密码并入 chroot.conf（PASS=），与 PORT/USER 同一份连接配置
-            #chroot.conf 在模块目录内，/data/adb 只有 root 可读；再收紧到 600
-            conf_set PASS "$ROOT_PW" "$MODPATH/chroot.conf" || abort "! 无法保存初始密码"
-            chmod 600 "$MODPATH/chroot.conf" 2>/dev/null
+            mkdir -p "$LINUX_DIR/$_d" || exit 1
         fi
-        #清理历史位置（独立密码文件 / chroot 内 / sdcard）
-        rm -f "$MODPATH/chroot-password.txt" 2>/dev/null
-        rm -f "$mnt/root/.chroot-password.txt" 2>/dev/null
-        rm -f /sdcard/chroot-root-password.txt 2>/dev/null
-
-        #host key 持久化：持久区已有就直接恢复，重装不再换指纹
-        if [ -f "$LINUX_DIR/etc_ssh/ssh_host_ed25519_key" ]; then
-            mkdir -p "$mnt/etc/ssh"
-            cp -a "$LINUX_DIR/etc_ssh"/ssh_host_* "$mnt/etc/ssh/" 2>/dev/null
-            chmod 600 "$mnt/etc/ssh"/ssh_host_*_key 2>/dev/null
-            ui_print "- 已恢复持久 SSH host key"
-        fi
-
-        #生成host keys
-        $busybox chroot $mnt /usr/bin/env -i \
-            PATH=/usr/bin:/bin HOME=/root TMPDIR=/tmp \
-            /bin/sh -c "ssh-keygen -A" 2>/dev/null
-
-        #首次生成后存入持久区
-        if [ ! -f "$LINUX_DIR/etc_ssh/ssh_host_ed25519_key" ] && [ -d "$mnt/etc/ssh" ]; then
-            cp -a "$mnt/etc/ssh"/ssh_host_* "$LINUX_DIR/etc_ssh/" 2>/dev/null
-            chmod 600 "$LINUX_DIR/etc_ssh"/ssh_host_*_key 2>/dev/null
-            ui_print "- SSH host key 已存入持久区"
-        fi
-
-        ui_print "- SFTP 预装完成 (端口 $CHROOT_PORT, 用户 root)"
-        ui_print "- 请在 WebUI 状态页查看连接信息，原有系统密码不重置"
-        ui_print "! 登录后请尽快修改密码，建议改用密钥登录"
+        cl_tree_clear "$LINUX_DIR/$_d" || exit 1
+    done
+    # 不能先 chmod 再信任曾允许他人写入的密钥目录。
+    case "$("$busybox" stat -c '%u:%a' "$LINUX_DIR/etc_ssh")" in
+        0:7[0145][0145]) chmod 700 "$LINUX_DIR/etc_ssh" || exit 1 ;;
+        *) ui_print '! SSH 密钥目录属主或权限异常'; exit 1 ;;
+    esac
+    inst_offline "$SRC_DIR" prepare || { ui_print '! SSH 离线初始化或校验失败'; exit 1; }
+    if [ "$_old" = "$OLD_MNT" ]; then
+        _legacy=1
+        ! inst_exists "$mnt" && cl_tree_clear "$OLD_MNT" && cl_root_valid "$OLD_MNT" && mv "$OLD_MNT" "$mnt" || exit 1
     fi
-
-    #卸载（先按清单逐个卸，再用挂载表兜底，确保不残留）
-    $busybox umount $mnt/dev/pts 2>/dev/null
-    $busybox umount $mnt/dev 2>/dev/null
-    $busybox umount $mnt/proc 2>/dev/null
-    $busybox umount $mnt/sys 2>/dev/null
-    $busybox umount $mnt/run 2>/dev/null
-    unmount_leftover_mounts "$mnt"
-    _left=$(leftover_mount_count "$mnt")
-    if [ "$_left" != "0" ]; then
-        ui_print "! 警告：仍有 $_left 个挂载点未卸载"
-        ui_print "! 下次重装前请先运行 stop-chroot-linux-ubuntu.sh"
+    if [ "$INSTALL_MODE" = incremental ]; then
+        ui_print '- 保留原系统和认证配置，只补缺失的发行版文件'
+        inst_increment || { ui_print '! 增量安装失败'; exit 1; }
+    else
+        if [ "$INSTALL_MODE" = replace ]; then
+            inst_backup || { ui_print '! 旧系统备份或校验失败，未切换'; exit 1; }
+            cl_tree_clear "$STAGE_DIR" && ! inst_exists "$PREVIOUS" && cl_tree_clear "$mnt" &&
+                cl_root_valid "$mnt" && mv "$mnt" "$PREVIOUS" || exit 1
+        fi
+        _new_id=$("$busybox" stat -c '%d:%i' "$SRC_DIR") || exit 1
+        _switching=1
+        ! inst_exists "$mnt" && cl_tree_clear "$STAGE_DIR" && inst_layout "$SRC_DIR" && mv "$SRC_DIR" "$mnt" || exit 1
     fi
+    inst_layout "$mnt" && [ "$(series_of "$(actual_rootfs_label "$mnt")")" = "$_series" ] || exit 1
+    for _d in root_home usr_local; do
+        case "$_d" in root_home) _src="$mnt/root" ;; usr_local) _src="$mnt/usr/local" ;; esac
+        _contents=$(ls -A "$LINUX_DIR/$_d") || exit 1
+        if [ -z "$_contents" ] && inst_dir "$_src"; then
+            cp -a "$_src/." "$LINUX_DIR/$_d/" || exit 1
+        fi
+    done
+    if [ "$INSTALL_MODE" != incremental ]; then
+        inst_file "$STAGE_DIR/chroot.conf" && cp -p "$STAGE_DIR/chroot.conf" "$MODPATH/chroot.conf" || exit 1
+    fi
+    _label=$(actual_rootfs_label "$mnt") || exit 1
+    [ ! -L "$LINUX_DIR/rootfs-version.txt" ] && [ ! -d "$LINUX_DIR/rootfs-version.txt" ] &&
+        printf '%s\n' "$_label" > "$STAGE_DIR/version" && mv -f "$STAGE_DIR/version" "$LINUX_DIR/rootfs-version.txt" || exit 1
+    _committed=1
+    ui_print "- SSH 已通过校验（端口 $CHROOT_PORT），请在 WebUI 查看连接信息"
+    exit 0
+)
+
+if [ -f "$MODPATH/module-only.flag" ]; then
+    cl_root_valid "$mnt" || abort "! 此更新包只适用于已安装的完整 Ubuntu 系统"
+    inst_keep_config || abort "! 原模块配置缺失或异常，停止更新"
+    INSTALL_MODE=skip
+    rm -f "$MODPATH/module-only.flag"
+else
+    choose_install_mode
 fi
-
-printf '%s\n' "$ROOTFS_LABEL" > "$LINUX_DIR/rootfs-version.txt" 2>/dev/null
+if [ "$INSTALL_MODE" != "skip" ]; then
+    inst_install || abort "! 安装失败；请检查上面的错误，勿直接清空暂存目录"
 else
     ui_print "- 仅更新模块：不停止、不卸载、不安装系统，只替换模块文件"
     OLD_MODULE=/data/adb/modules/ChrootLinux
     if [ -d "$OLD_MODULE" ] && [ "$OLD_MODULE" != "$MODPATH" ]; then
-        [ -f "$OLD_MODULE/chroot.conf" ] && cp -f "$OLD_MODULE/chroot.conf" "$MODPATH/chroot.conf" 2>/dev/null
+        if [ -f "$OLD_MODULE/chroot.conf" ]; then inst_keep_config || abort "! 无法保留原模块配置"; fi
         # 旧版本把密码放在独立文件：迁移进 chroot.conf 的 PASS=
         if [ -f "$OLD_MODULE/chroot-password.txt" ] && ! grep -q '^PASS=' "$MODPATH/chroot.conf" 2>/dev/null; then
             _old_pw=$(tr -d ' \r\n' < "$OLD_MODULE/chroot-password.txt" 2>/dev/null)
-            [ -n "$_old_pw" ] && conf_set PASS "$_old_pw" "$MODPATH/chroot.conf"
+            [ -n "$_old_pw" ] && inst_conf_set PASS "$_old_pw" "$MODPATH/chroot.conf"
         fi
         rm -f "$MODPATH/chroot-password.txt" 2>/dev/null
         ui_print "- 已保留旧模块的连接配置"
@@ -729,9 +677,6 @@ set_perm $MODPATH/webui-local.sh 0 0 0755
 if [ -f "$MODPATH/chroot.conf" ]; then set_perm "$MODPATH/chroot.conf" 0 0 0600; fi
 if [ -f "$OLD_MODULE/keepawake" ]; then touch "$MODPATH/keepawake"; fi
 set_perm $MODPATH/set.sh 0 0 0755
-if [ "$INSTALL_MODE" != "skip" ] && [ -f "$mnt/usr/bin/set.sh" ]; then
-    set_perm $mnt/usr/bin/set.sh 0 0 0755
-fi
 #WebUI 辅助脚本（状态采集/列目录/同步模块描述）
 set_perm $MODPATH/webui-status.sh 0 0 0755
 set_perm $MODPATH/webui-ls.sh 0 0 0755
@@ -746,3 +691,4 @@ set_perm $MODPATH/rootfs-bak.sh 0 0 0755
 
 #默认权限请勿删除
 set_perm $MODPATH/service.sh 0 0 0755
+cl_unlock

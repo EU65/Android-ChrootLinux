@@ -8,10 +8,14 @@
 
 启动时保留已有 DNS、hosts、时区、语言与 SSH 配置。Android 工具环境由 `/etc/profile.d/zz-chroot-android.sh` 提供。运行时保持唤醒默认关闭，不禁用 Android Doze，不改宿主机名或 IP 转发设置。
 
+**仅更新模块：** `python3 tools/build-zip.py --module-only` 可生成不带 RootFS 的更新包。仅适用于已有完整 Ubuntu 及模块连接配置的设备，不重装系统。模块启动时会清理旧版原样写入的 APT 宽松认证配置。已有主机密钥没有明确构建机标记时不会自动替换。
+
+管理操作使用文件锁互斥。安装时发现残留挂载、异常系统目录或未完成的暂存目录会中止，请检查后再处理。建议仍保留独立的数据备份。
+
 ## 特性
 
 - 持久化：`/root`、`/workspace`、`/usr/local`、`/opt` 绑定到 `/data/local/linux/` 下，重装不丢
-- SSH host key 跨重装保留，客户端不会报指纹变更
+- 设备本地生成并持久化 SSH 主机密钥。旧版带构建机标记的密钥会更新，请先在设备端核对新指纹再信任。
 - 端口随机（20000–59999）、root 密码 12 位随机；连接信息（`PORT`/`USER`/`PASS`）统一存 `chroot.conf`，模块描述不含密码
 - 密码可随时在 WebUI 里改（状态页「密码」行右侧「修改」），改完立即生效、无需重启 SSH
 - `/data` 白名单挂载：应用目录只读，仅 `media`、`local/tmp` 可写

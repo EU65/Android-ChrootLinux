@@ -1,6 +1,101 @@
 #!/system/bin/sh
 #公共函数库 - 所有脚本共用
 
+# 所有改变实例状态的入口使用同一目录锁；父进程的令牌通过环境变量交给子进程。
+# 锁目录记录持有者 PID，异常退出遗留的锁只有在 PID 已消失时才会被回收。
+cl_lock() {
+    local dir lock pid token
+    dir=${LINUX_DIR:-/data/local/linux}
+    lock="$dir/.chrootlinux.lock.d"
+    [ -x "$busybox" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+    if [ -n "${CHROOTLINUX_LOCK_TOKEN:-}" ] && [ -f "$lock/token" ] && [ ! -L "$lock/token" ]; then
+        [ "$(cat "$lock/token" 2>/dev/null)" = "$CHROOTLINUX_LOCK_TOKEN" ] && return 0
+    fi
+    if ! mkdir "$lock" 2>/dev/null; then
+        pid=$(cat "$lock/pid" 2>/dev/null) || return 1
+        case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$pid" = "$$" ] && return 1
+        kill -0 "$pid" 2>/dev/null && return 1
+        rm -rf "$lock" 2>/dev/null || return 1
+        mkdir "$lock" 2>/dev/null || return 1
+    fi
+    token="$$-$(date +%s)-$$"
+    (umask 077; printf '%s\n' "$$" > "$lock/pid" && printf '%s\n' "$token" > "$lock/token") || { rm -rf "$lock"; return 1; }
+    CL_LOCK_OWNED=1
+    export CHROOTLINUX_LOCK_TOKEN="$token"
+}
+cl_unlock() {
+    local dir lock
+    dir=${LINUX_DIR:-/data/local/linux}
+    lock="$dir/.chrootlinux.lock.d"
+    [ "${CL_LOCK_OWNED:-0}" = 1 ] || return 0
+    [ "$(cat "$lock/token" 2>/dev/null)" = "${CHROOTLINUX_LOCK_TOKEN:-x}" ] && rm -rf "$lock"
+    CL_LOCK_OWNED=0
+    unset CHROOTLINUX_LOCK_TOKEN
+}
+cl_busy() (
+    dir=${LINUX_DIR:-/data/local/linux}; lock="$dir/.chrootlinux.lock.d"
+    [ -d "$lock" ] || return 1
+    pid=$(cat "$lock/pid" 2>/dev/null) || return 0
+    case "$pid" in ''|*[!0-9]*) return 0 ;; esac
+    kill -0 "$pid" 2>/dev/null
+)
+
+# 同时检查当前及 Android init 的挂载视图。读不到表、符号链接或路径不规范均拒绝清理。
+cl_tree_clear() {
+    local tree="$1" tab
+    [ -d "$tree" ] && [ ! -L "$tree" ] && [ "$(readlink -f "$tree")" = "$tree" ] || return 1
+    for tab in /proc/self/mountinfo /proc/1/mountinfo; do
+        awk -v p="$tree" 'NF<10 || $5==p || index($5,p "/")==1 {bad=1;exit} END{exit (bad || !NR)}' "$tab" || return 1
+    done
+}
+cl_root_valid() {
+    local base="$1" d
+    for d in "$base" "$base/usr" "$base/usr/bin" "$base/etc"; do
+        [ -d "$d" ] && [ ! -L "$d" ] || return 1
+    done
+    [ ! -L "$base/usr/bin/bash" ] && [ -f "$base/usr/bin/bash" ] && [ -s "$base/usr/bin/bash" ] && [ -x "$base/usr/bin/bash" ]
+}
+cl_remove_tree() {
+    local target="$1"
+    [ "$LINUX_DIR" = /data/local/linux ] && [ "${target%/*}" = "$LINUX_DIR" ] || return 1
+    case "${target##*/}" in
+        ubuntu|chroot-linux-ubuntu|.rootfs_stage|.rollback_stage.??????|.ubuntu-old.??????) ;;
+        *) return 1 ;;
+    esac
+    cl_tree_clear "$target" && "$busybox" rm -rf "$target"
+}
+
+# 只撤销旧版构建器原样写入的 APT 豁免。其他配置由用户管理。
+cl_migrate_apt() {
+    local base="$1" f hash d
+    for d in "$base" "$base/etc" "$base/etc/apt" "$base/etc/apt/apt.conf.d"; do
+        [ ! -L "$d" ] || return 1
+    done
+    f="$base/etc/apt/apt.conf.d/99chrootlinux-insecure"
+    [ ! -L "$f" ] || return 1
+    [ -e "$f" ] || return 0
+    [ -f "$f" ] || return 1
+    hash=$("$busybox" sha256sum "$f") || return 1
+    if [ "${hash%% *}" = 1cddecc0706428950f00eb01b3fc5a439cd291a4907e44aec1618192102e8a0e ]; then
+        rm -f "$f" || return 1
+    else
+        echo 'ChrootLinux: APT 配置已被修改，未自动删除，请检查软件源认证策略。' >&2
+    fi
+    return 0
+}
+
+cl_persist_ready() {
+    local pair from to src_id dst_id
+    for pair in $PERSIST_DIRS; do
+        from="$LINUX_DIR/${pair%%:*}"; to="$mnt${pair##*:}"
+        [ ! -L "$from" ] && [ ! -L "$to" ] && [ -d "$from" ] && [ -d "$to" ] && _is_mounted "$to" || return 1
+        src_id=$("$busybox" stat -c '%d:%i' "$from") || return 1
+        dst_id=$("$busybox" stat -c '%d:%i' "$to") || return 1
+        [ -n "$src_id" ] && [ "$src_id" = "$dst_id" ] || return 1
+    done
+}
+
 #日志函数
 bllog() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $1"
@@ -380,11 +475,12 @@ unmount_leftover_mounts() {
     local _base="$1" _round=0 _list
     [ -d "$_base" ] || return 0
     while [ $_round -lt 3 ]; do
-        _list=$(awk -v p="$_base" 'index($2, p) == 1 { print length($2), $2 }' /proc/mounts \
+        _list=$(awk -v p="$_base" 'index($2, p "/") == 1 { print length($2), $2 }' /proc/mounts \
             | sort -rn | cut -d' ' -f2-)
         [ -z "$_list" ] && break
-        echo "$_list" | while read -r _mp; do
-            $busybox umount "$_mp" 2>/dev/null || $busybox umount -l "$_mp" 2>/dev/null
+        echo "$_list" | while IFS= read -r _mp; do
+            [ "$(readlink -f "$_mp")" = "$_mp" ] || return 1
+            "$busybox" umount "$_mp" || return 1
         done
         _round=$((_round + 1))
     done
@@ -392,7 +488,9 @@ unmount_leftover_mounts() {
 
 # 统计某路径下的挂载点数量
 leftover_mount_count() {
-    awk -v p="$1" 'index($2, p) == 1' /proc/mounts 2>/dev/null | wc -l
+    local count
+    count=$(awk -v p="$1" 'NF<4 {bad=1;exit} $2==p || index($2,p "/")==1 {n++} END{if (!NR || bad) exit 1; print n+0}' /proc/self/mounts) || { echo unknown; return 1; }
+    printf '%s\n' "$count"
 }
 
 #判断某挂载点在 /proc/mounts 中是否已处于只读
@@ -575,6 +673,7 @@ mount_persist_dirs() {
     for _pair in $PERSIST_DIRS; do
         _src="$LINUX_DIR/${_pair%%:*}"
         _dst="$mnt${_pair##*:}"
+        [ ! -L "$_src" ] && [ ! -L "$_dst" ] || return 1
         [ -d "$_src" ] || continue
         mkdir -p "$_dst" 2>/dev/null
         if _is_mounted "$_dst"; then
@@ -725,7 +824,7 @@ mount_linux_chroot() {
     mount_vendor_partitions
 
     # 用户持久区（rootfs 之外，升级不丢）
-    mount_persist_dirs
+    mount_persist_dirs || return 1
 
     # /lib/modules
     if [ -d "/system/lib/modules" ]; then
@@ -811,6 +910,10 @@ kill_chroot_pids() {
     for pid in $left; do
         [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$mnt" ] && kill -KILL "$pid" 2>/dev/null
     done
+    [ -z "$left" ] || sleep 1
+    for path in /proc/[0-9]*; do
+        [ "$(readlink "$path/root" 2>/dev/null)" != "$mnt" ] || return 1
+    done
     return 0
 }
 
@@ -892,9 +995,10 @@ start_guest_sshd() {
     if [ ! -s "$mnt/etc/ssh/ssh_host_ed25519_key" ] && [ ! -s "$mnt/etc/ssh/ssh_host_rsa_key" ] && [ ! -s "$mnt/etc/ssh/ssh_host_ecdsa_key" ]; then
         guest_exec /usr/bin/ssh-keygen -A || return 1
     fi
+    cl_host_identity || return 1
     guest_exec /usr/sbin/sshd -t -p "$PORT" || return 1
     existing=$(chroot_sshd_pid "$PORT") && { bllog "[+] 复用现有 SSH 监听进程 PID=$existing"; return 0; }
-    guest_exec /usr/sbin/sshd -p "$PORT" -E /var/log/sshd.log || return 1
+    guest_exec /usr/sbin/sshd -p "$PORT" -E /var/log/sshd.log 9>&- || return 1
     for i in 1 2 3 4 5; do
         if chroot_sshd_pid "$PORT" >/dev/null; then bllog '[+] SSH 已启动'; return 0; fi
         sleep 1
@@ -906,11 +1010,83 @@ start_guest_sshd() {
 start_chroot_services() {
     local d ready=1
     [ -x "$mnt/usr/sbin/sshd" ] || { bllog '[-] 缺少 OpenSSH Server'; return 1; }
+    cl_root_valid "$mnt" || return 1
+    cl_persist_ready || ready=0
     for d in dev proc sys run system root; do _is_mounted "$mnt/$d" || ready=0; done
     if [ "$ready" != 1 ]; then mount_linux_chroot || return 1; fi
-    for d in dev proc sys run; do _is_mounted "$mnt/$d" || { bllog "[-] 未挂载 $d"; return 1; }; done
-    prepare_guest_defaults || return 1
+    for d in dev proc sys run system; do _is_mounted "$mnt/$d" || { bllog "[-] 未挂载 $d"; return 1; }; done
+    cl_persist_ready || { bllog '[-] 持久目录未正确挂载，拒绝启动'; return 1; }
+    cl_migrate_apt "$mnt" && prepare_guest_defaults || return 1
     start_guest_sshd || return 1
     apply_chroot_power || bllog '[-] 唤醒锁设置失败'
     return 0
 }
+
+# 只操作挂载表中本实例的子挂载。根本身是挂载点时不可卸掉它后操作下层目录。
+# 不用固定路径 umount（可能跟随链接），不匹配 ubuntu-*，不使用 lazy 卸载。
+cl_stop_instance() (
+    mnt=$1
+    [ ! -L "$mnt" ] && [ -d "$mnt" ] || return 1
+    instance_points=$(awk -v p="$mnt" '
+        NF < 4 || $2 == p { exit 1 }
+        index($2,p "/") == 1 { print length($2), $2 }
+        END { if (!NR) exit 1 }
+    ' /proc/mounts) || return 1
+    (kill_chroot_pids) || return 1
+    chroot_power off || :
+    if [ -n "$instance_points" ]; then
+        instance_points=$(printf '%s\n' "$instance_points" | sort -rn) || return 1
+        while IFS=' ' read -r depth point; do
+            case "$point" in *'\'*) return 1 ;; esac
+            [ "$(readlink -f "$point")" = "$point" ] || return 1
+            "$busybox" umount "$point" || return 1
+        done <<EOF
+$instance_points
+EOF
+    fi
+    cl_tree_clear "$mnt"
+)
+
+# 旧镜像中 ssh-keygen 生成的构建机密钥不能作为设备身份继续使用。
+# 只替换公钥带有明确 GitHub runner 标识的旧密钥；本机正常密钥保持原样。
+cl_runner_pub() {
+    [ -f "$1" ] && [ ! -L "$1" ] && grep -Eq '[[:space:]]root@(runnervm[[:alnum:]-]+|fv-az[[:alnum:]-]+)$' "$1"
+}
+cl_host_identity() (
+    umask 077
+    dir="$mnt/etc/ssh"; store="$LINUX_DIR/etc_ssh"
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ ! -L "$store" ] || exit 1
+    mkdir -p "$store" || exit 1
+    case "$("$busybox" stat -c '%u:%a' "$store")" in 0:7[0145][0145]) chmod 700 "$store" || exit 1 ;; *) exit 1 ;; esac
+    cl_tree_clear "$store" || exit 1
+    for type in ed25519 ecdsa rsa; do
+        key=ssh_host_${type}_key; live="$dir/$key"; saved="$store/$key"
+        for f in "$live" "$saved" "$live.pub" "$saved.pub"; do
+            [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || exit 1
+        done
+        if ! cl_runner_pub "$live.pub" && ! cl_runner_pub "$saved.pub"; then continue; fi
+        # 持久副本若已换新（例如回滚一个旧备份），优先恢复本机身份。
+        tmp=$(mktemp -d "$dir/.cl-key.XXXXXX") || exit 1
+        trap 'rm -f "$tmp/key" "$tmp/key.pub"; rmdir "$tmp" 2>/dev/null || :' EXIT
+        if [ -s "$saved" ] && ! cl_runner_pub "$saved.pub" && ! "$busybox" cmp -s "$saved" "$live"; then
+            case "$("$busybox" stat -c '%u:%a:%h' "$saved")" in 0:600:1|0:400:1) ;; *) exit 1 ;; esac
+            cp "$saved" "$tmp/key" || exit 1
+        elif [ -s "$live" ] && ! cl_runner_pub "$live.pub" && ! "$busybox" cmp -s "$saved" "$live"; then
+            cp "$live" "$tmp/key" || exit 1
+        else
+            guest_exec /usr/bin/ssh-keygen -q -t "$type" -N '' -C 'ChrootLinux' -f "/etc/ssh/${tmp##*/}/key" || exit 1
+        fi
+        chmod 600 "$tmp/key" || exit 1
+        guest_exec /usr/bin/ssh-keygen -y -P '' -f "/etc/ssh/${tmp##*/}/key" > "$tmp/key.pub" || exit 1
+        [ -s "$tmp/key.pub" ] && chmod 644 "$tmp/key.pub" || exit 1
+        for ext in '' .pub; do
+            t=$(mktemp "$store/.cl-key.XXXXXX") || exit 1
+            cp -p "$tmp/key$ext" "$t" && mv -f "$t" "$saved$ext" || { rm -f "$t"; exit 1; }
+        done
+        mv -f "$tmp/key" "$live" && mv -f "$tmp/key.pub" "$live.pub" || exit 1
+        rmdir "$tmp" || exit 1
+        trap - EXIT
+        echo "ChrootLinux: 已更换旧构建机 SSH 身份 ($type)，请核对新指纹。" >&2
+    done
+    exit 0
+)

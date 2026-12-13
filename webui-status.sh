@@ -20,24 +20,34 @@ for d in wlan0 eth0 wlan1; do
 done
 
 MODULE_DIR=$M
-mnt=/data/local/linux/ubuntu
-[ -d "$mnt" ] || mnt=/data/local/linux/chroot-linux-ubuntu
-. "$M/functions.sh"
+LINUX_DIR=/data/local/linux
+mnt=$LINUX_DIR/ubuntu
+if [ ! -d "$mnt" ] && [ -d "$LINUX_DIR/chroot-linux-ubuntu" ]; then
+    mnt=$LINUX_DIR/chroot-linux-ubuntu
+fi
+. "$M/functions.sh" || exit 1
 busybox=$(detect_busybox)
+[ -x "$busybox" ] || exit 1
+command -v cl_busy >/dev/null && command -v chroot_sshd_pid >/dev/null || exit 1
+# 锁在采样期间释放时，本次仍按忙处理，避免把中间状态当成最终结果。
+BUSY=0
+cl_busy >/dev/null && BUSY=1
 R=0
 chroot_sshd_pid "$P" >/dev/null && R=1
 KEEP=0
 [ ! -f "$M/keepawake" ] || KEEP=1
 
-N=$(awk 'index($2,"/data/local/linux/ubuntu")==1' /proc/mounts 2>/dev/null | wc -l | tr -d ' ')
-[ -z "$N" ] && N=0
+# 仅统计根目录本身及其子挂载；读取失败不能当作已全部卸载。
+N=$(awk -v base="$mnt" '$2 == base || index($2, base "/") == 1 { n++ } END { print n+0 }' /proc/mounts 2>/dev/null) || exit 1
 
 OS=""
 [ -f /data/local/linux/rootfs-version.txt ] && OS=$(tr -d '\r\n' < /data/local/linux/rootfs-version.txt 2>/dev/null)
-[ -z "$OS" ] && [ -r /data/local/linux/ubuntu/etc/os-release ] && OS=$(grep '^PRETTY_NAME=' /data/local/linux/ubuntu/etc/os-release 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
+[ -z "$OS" ] && [ -r "$mnt/etc/os-release" ] && OS=$(grep '^PRETTY_NAME=' "$mnt/etc/os-release" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"')
 [ -z "$OS" ] && OS="未知"
 
+cl_busy >/dev/null && BUSY=1
 OUT="RUN=$R
+BUSY=$BUSY
 PORT=$P
 USER=$U
 KEEP=$KEEP
