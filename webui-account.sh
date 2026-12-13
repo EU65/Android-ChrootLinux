@@ -149,21 +149,12 @@ esac
 # ---- 4. 只保留最近 10 份 shadow 备份 ----
 ls -1t "$SHADOW_HOST".bak.* 2>/dev/null | sed -n '11,$p' | while read -r f; do rm -f "$f"; done
 
-# ---- 5. 同步 chroot.conf（PASS）+ 重写 module.prop 描述 ----
-# 密码并入 chroot.conf，与 PORT/USER 同一份连接配置；不能整体覆盖，只改 PASS 行
+# 更新仅 root 可读的账号设置，不将口令或散列返回页面。
+umask 077
 CF="$M/chroot.conf"
-touch "$CF" 2>/dev/null
-_tmp="$CF.tmp.$$"
-awk -v v="$PW" 'index($0,"PASS=")==1 {print "PASS=" v; d=1; next} {print} END{ if(!d) print "PASS=" v }' "$CF" > "$_tmp" 2>/dev/null && mv "$_tmp" "$CF"
-rm -f "$_tmp" 2>/dev/null
-chmod 600 "$CF" 2>/dev/null
-
-[ "$SELFTEST" = "0" ] && sh "$M/webui-desc.sh" >/dev/null 2>&1
-
-D=$(grep '^description=' "$M/module.prop" 2>/dev/null | head -1 | cut -d= -f2-)
-
-emit "OK=1
-PW=$PW
-HASH=$NH
-BACKUP=$BK
-DESC=$D"
+_tmp=$(mktemp "$M/.account.XXXXXX") || fail '创建临时文件失败'
+if ! awk -v v="$PW" 'index($0,"PASS=")==1 {print "PASS=" v; d=1; next} {print} END{ if(!d) print "PASS=" v }' "$CF" > "$_tmp" || ! chmod 600 "$_tmp" || ! mv -f "$_tmp" "$CF"; then
+    rm -f "$_tmp"
+    fail '系统密码已改，但账号配置同步失败'
+fi
+emit 'OK=1'

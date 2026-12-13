@@ -7,8 +7,6 @@ M=/data/adb/modules/ChrootLinux
 P=$(grep '^PORT=' "$M/chroot.conf" 2>/dev/null | cut -d= -f2)
 [ -z "$P" ] && P="?"
 
-W=$(grep '^PASS=' "$M/chroot.conf" 2>/dev/null | head -1 | cut -d= -f2-)
-
 U=$(grep '^USER=' "$M/chroot.conf" 2>/dev/null | cut -d= -f2)
 [ -z "$U" ] && U=root
 
@@ -21,8 +19,15 @@ for d in wlan0 eth0 wlan1; do
     esac
 done
 
+MODULE_DIR=$M
+mnt=/data/local/linux/ubuntu
+[ -d "$mnt" ] || mnt=/data/local/linux/chroot-linux-ubuntu
+. "$M/functions.sh"
+busybox=$(detect_busybox)
 R=0
-pgrep -f "sshd -D -p" >/dev/null 2>&1 && R=1
+chroot_sshd_pid "$P" >/dev/null && R=1
+KEEP=0
+[ ! -f "$M/keepawake" ] || KEEP=1
 
 N=$(awk 'index($2,"/data/local/linux/ubuntu")==1' /proc/mounts 2>/dev/null | wc -l | tr -d ' ')
 [ -z "$N" ] && N=0
@@ -35,7 +40,7 @@ OS=""
 OUT="RUN=$R
 PORT=$P
 USER=$U
-PW=$W
+KEEP=$KEEP
 LAN=$LAN
 MNT=$N
 OS=$OS"

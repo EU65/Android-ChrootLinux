@@ -1,12 +1,1 @@
-#图形加速
-ro.config.avoid_gfx_accel=false
-
-# prevent bootloop防止重启回环
-ro.control_privapp_permissions=log
-
-#防止手机空闲（锁屏）的时候断开手机网络连接
-ro.config.hw_power_saving=false
-
-#挂机不考虑耗电，保证lxc不断网必选。
-pm.sleep_mode=4
-ro.ril.disable.power.collapse=1
+# ChrootLinux: do not override Android system properties.

@@ -13,6 +13,7 @@ FILES = [
     'chroot-linux-ubuntu.tar.gz',
     'customize.sh',
     'functions.sh',
+    'android-profile.sh',
     'module.prop',
     'service.sh',
     'set.sh',
@@ -23,6 +24,7 @@ FILES = [
     'README.md',
     'rootfs-version.txt',
     'webui-status.sh',
+    'webui-local.sh',
     'webui-ls.sh',
     'webui-log.sh',
     'webui-mounts.sh',
@@ -70,7 +72,10 @@ with zipfile.ZipFile(OUT, 'w') as z:
             z.write(src, f, compress_type=ct)
 with zipfile.ZipFile(OUT) as z:
     bad = z.testzip()
-    n = len(z.namelist())
+    names = z.namelist()
+    n = len(names)
+    if bad or n != len(set(names)) or set(names) != set(FILES):
+        raise SystemExit(f'Invalid module ZIP: bad={bad}, entries={n}')
 size = os.path.getsize(OUT)
 md5 = hashlib.md5(open(OUT, 'rb').read()).hexdigest()
 print('ENTRIES=%d TESTZIP=%s SIZE=%d MD5=%s' % (n, bad or 'ok', size, md5))

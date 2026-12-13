@@ -399,7 +399,8 @@
 
     <section class="glass card">
       <div class="row pwwrap"><span>用户名</span><b id="user">root</b><span class="rowbtns"><button class="btn mini" id="btn-copy-user">复制</button></span></div>
-      <div class="row pwwrap"><span>密码</span><b id="pw">—</b><span class="rowbtns"><button class="btn mini" id="btn-copy">复制</button><button class="btn mini" id="btn-pw-edit">修改</button></span></div>
+      <div class="row pwwrap"><span>密码</span><b id="pw">••••••</b><span class="rowbtns"><button class="btn mini" id="btn-reveal">查看</button><button class="btn mini" id="btn-copy">复制</button><button class="btn mini" id="btn-pw-edit">修改</button></span></div>
+      <div class="row"><span>运行时保持唤醒</span><b id="keep-state">关闭</b><button class="btn mini" id="btn-keep">开启</button></div>
       <div class="row"><span>系统版本</span><b id="osver">—</b></div>
       <div class="row"><span>挂载点</span><b id="mnt">—</b><button class="btn mini" id="btn-mounts">查看</button></div>
       <div class="row"><span>RootFS 备份</span><b id="bakcount">—</b><button class="btn mini" id="btn-baks">管理</button></div>
@@ -745,8 +746,9 @@
     el("port-v").textContent = port;
     el("port-v").dataset.port = port;
     el("port-v-alt").textContent = port;
-    el("pw").textContent = s.PW || "—";
-    el("pw").dataset.pw = s.PW || "";
+    el("keep-state").textContent = s.KEEP === "1" ? "已开启" : "关闭";
+    el("btn-keep").textContent = s.KEEP === "1" ? "关闭" : "开启";
+    el("btn-keep").dataset.enabled = s.KEEP;
     el("user").textContent = s.USER || "root";
     el("user").dataset.user = s.USER || "root";
     el("mnt").textContent = (s.MNT || "0") + (running ? " 个挂载点" : "（应为 0）");
@@ -770,7 +772,39 @@
         function () { toast("复制失败，请长按选择"); });
     } catch (e) { toast("复制失败，请长按选择"); }
   }
-  el("btn-copy").onclick = function () { copyText(el("pw").dataset.pw, "密码已复制"); };
+  var pwTimer, pwRequest = 0;
+  function hideLogin() {
+    ++pwRequest;
+    clearTimeout(pwTimer);
+    el("pw").textContent = "••••••";
+    el("btn-reveal").textContent = "查看";
+  }
+  document.addEventListener("visibilitychange", function () { if (document.hidden) hideLogin(); });
+  window.addEventListener("pagehide", hideLogin);
+  async function readLogin(copy) {
+    var request = ++pwRequest;
+    var raw = await sh(scriptCall("webui-local.sh", "show"));
+    if (request !== pwRequest || document.hidden) return;
+    var value = b64utf8(raw).replace(/[\r\n]+$/, "");
+    if (!value) return toast("未保存密码");
+    if (copy) return copyText(value, "密码已复制");
+    el("pw").textContent = value;
+    el("btn-reveal").textContent = "隐藏";
+    clearTimeout(pwTimer);
+    pwTimer = setTimeout(hideLogin, 15000);
+  }
+  el("btn-reveal").onclick = function () { if (this.textContent === "隐藏") hideLogin(); else readLogin(false); };
+  el("btn-copy").onclick = function () { readLogin(true); };
+  el("btn-keep").onclick = async function () {
+    var on = this.dataset.enabled !== "1";
+    if (on && !(await confirmBox("运行时持有独立唤醒锁，可能增加待机耗电。确认开启？"))) return;
+    this.disabled = true;
+    try {
+      var raw = await sh(scriptCall("webui-local.sh", on ? "on" : "off"));
+      toast(String(raw || "").trim() === "OK" ? "已更新唤醒设置" : "无法更新唤醒设置");
+      await refresh();
+    } finally { this.disabled = false; }
+  };
   el("btn-copy-user").onclick = function () { copyText(el("user").dataset.user, "用户名已复制"); };
 
   function portNow() { return el("port-v").dataset.port || ""; }
@@ -843,8 +877,7 @@
       var r = kv(out);
       if (r.OK === "1") {
         closePw();
-        toast("密码已修改，已同步模块描述");
-        /* 状态里的密码是隐藏的，刷新后取新值 */
+        hideLogin(); toast("密码已修改");
         await refresh();
       } else {
         var msg = (r.ERR || "未知错误").trim();
@@ -1372,7 +1405,7 @@
     await sh('setsid sh ' + M + '/start-chroot-linux-ubuntu.sh --no-shell </dev/null >/data/local/tmp/webui_start.log 2>&1 &');
     await new Promise(function (r) { setTimeout(r, 10000); });
     await refresh();
-    toast("启动完成");
+    toast(el("btn-toggle").dataset.running === "1" ? "启动完成" : "尚未确认启动，请检查 SSH 日志");
   }
 
   async function doStop() {
@@ -1381,7 +1414,8 @@
     await sh('sh ' + M + '/stop-chroot-linux-ubuntu.sh 2>&1 | tail -6');
     await new Promise(function (r) { setTimeout(r, 1500); });
     await refresh();
-    toast("已停止");
+    if (el("btn-toggle").dataset.running === "1") { toast("未能确认 SSH 停止"); return false; }
+    toast("SSH 已停止");
     return true;
   }
 

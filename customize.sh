@@ -78,14 +78,16 @@ leftover_mount_count() {
 conf_set() {
     local _k="$1" _v="$2" _f="$3" _t
     [ -n "$_f" ] || return 1
-    touch "$_f" 2>/dev/null
-    _t="$_f.tmp.$$"
+    (umask 077; touch "$_f") || return 1
+    _t=$(mktemp "$_f.tmp.XXXXXX") || return 1
     awk -v k="$_k" -v v="$_v" '
         index($0, k "=") == 1 { print k "=" v; done = 1; next }
         { print }
         END { if (!done) print k "=" v }
     ' "$_f" > "$_t" 2>/dev/null && mv "$_t" "$_f"
+    local _status=$?
     rm -f "$_t" 2>/dev/null
+    return "$_status"
 }
 
 # 自动停止运行中的 chroot（重装/升级免手动 stop）
@@ -325,6 +327,8 @@ run_rootfs_bak() {
 }
 
 choose_install_mode
+OLD_MODULE=/data/adb/modules/ChrootLinux
+_cl_existing=0
 
 if [ "$INSTALL_MODE" != "skip" ]; then
 # ── 旧目录名兼容：chroot-linux-ubuntu → ubuntu ──
@@ -396,6 +400,7 @@ fi
 SRC_DIR="$STAGE_DIR/$rootfs_dir"
 
 if [ -d "$mnt/usr/bin" ]; then
+    _cl_existing=1
     # ═══ 增量安装 ═══
     # 已存在系统：只补齐缺失的文件，已存在的一律保留。
     # 用户数据、软件配置、apt 装过的包、SSH 密钥全在这里，绝不能覆盖。
@@ -526,10 +531,8 @@ else
     $busybox mountpoint -q $mnt/sys 2>/dev/null || $busybox mount -t sysfs sys $mnt/sys
     $busybox mountpoint -q $mnt/run 2>/dev/null || $busybox mount -t tmpfs tmpfs $mnt/run
 
-    #配置DNS
-    mkdir -p $mnt/etc
-    echo "nameserver 223.5.5.5" > $mnt/etc/resolv.conf
-    echo "nameserver 8.8.8.8" >> $mnt/etc/resolv.conf
+    # 安装时也遵循启动脚本的初始化规则，不覆盖用户配置。
+    ( MODULE_DIR="$MODPATH"; . "$MODPATH/functions.sh" && prepare_guest_defaults ) || ui_print "! 请检查 hosts、DNS 和 profile.d"
 
     #安装openssh-server
     # 关键：必须清掉继承自 Android 的 TMPDIR/TEMP —— 它们指向
@@ -563,58 +566,58 @@ else
         ui_print "! openssh-server 安装失败（可能未联网）"
         ui_print "! 启动 chroot 后手动执行 set.sh 即可补齐"
     else
-        #随机 SSH 端口（20000-59999），避开常见服务端口；被占用则重试
-        CHROOT_PORT=""
-        _try=0
-        while [ $_try -lt 8 ]; do
-            _raw=$($busybox od -An -N2 -tu2 /dev/urandom 2>/dev/null | $busybox tr -d ' \n')
-            case "$_raw" in ''|*[!0-9]*) _raw=$(( $(date +%s) % 40000 )) ;; esac
-            CHROOT_PORT=$(( _raw % 40000 + 20000 ))
-            $busybox netstat -tln 2>/dev/null | $busybox grep -q ":$CHROOT_PORT " || break
-            _try=$((_try + 1))
-        done
-        [ -z "$CHROOT_PORT" ] && CHROOT_PORT=$(( $(date +%s) % 40000 + 20000 ))
-        : > "$MODPATH/chroot.conf"
-        conf_set PORT "$CHROOT_PORT" "$MODPATH/chroot.conf"
-        conf_set USER root "$MODPATH/chroot.conf"
-
-        #配置sshd
-        if [ -f "$mnt/etc/ssh/sshd_config" ]; then
-            sed -i "s/^#*Port .*/Port $CHROOT_PORT/" $mnt/etc/ssh/sshd_config
-            sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' $mnt/etc/ssh/sshd_config
-            sed -i 's/^#*PermitRootLogin .*/PermitRootLogin yes/' $mnt/etc/ssh/sshd_config
-            # sftp 子系统：Ubuntu 26.04.1 默认已带，缺失时补上，重复时去重（重复定义会让 sshd 拒绝启动）
-            # 注意 toybox grep 的 BRE 不支持 \+，必须用 grep -E，否则永远判成「缺失」重复追加
-            if grep -qE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config; then
-                if [ "$(grep -cE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config)" -gt 1 ]; then
-                    awk '/^Subsystem[[:space:]]+sftp/ { if (seen++) next } { print }' \
-                        $mnt/etc/ssh/sshd_config > $mnt/etc/ssh/sshd_config.new \
-                        && mv $mnt/etc/ssh/sshd_config.new $mnt/etc/ssh/sshd_config
-                fi
-            else
-                echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> $mnt/etc/ssh/sshd_config
+        # 增量安装只恢复模块元数据，不重置系统密码和 SSH 认证策略。
+        if [ "$_cl_existing" = 1 ]; then
+            if [ -s "$OLD_MODULE/chroot.conf" ] && [ "$OLD_MODULE" != "$MODPATH" ]; then
+                cp -p "$OLD_MODULE/chroot.conf" "$MODPATH/chroot.conf" || abort "! 无法保留 SSH 连接配置"
             fi
-        fi
+            CHROOT_PORT=$(MODULE_DIR="$MODPATH"; . "$MODPATH/functions.sh" && chroot_port_ensure) || abort "! 无法获取 SSH 端口"
+        else
+            #随机 SSH 端口（20000-59999），避开常见服务端口；被占用则重试
+            CHROOT_PORT=""
+            _try=0
+            while [ $_try -lt 8 ]; do
+                _raw=$($busybox od -An -N2 -tu2 /dev/urandom 2>/dev/null | $busybox tr -d ' \n')
+                case "$_raw" in ''|*[!0-9]*) _raw=$(( $(date +%s) % 40000 )) ;; esac
+                CHROOT_PORT=$(( _raw % 40000 + 20000 ))
+                $busybox netstat -tln 2>/dev/null | $busybox grep -q ":$CHROOT_PORT " || break
+                _try=$((_try + 1))
+            done
+            [ -z "$CHROOT_PORT" ] && CHROOT_PORT=$(( $(date +%s) % 40000 + 20000 ))
+            (umask 077; : > "$MODPATH/chroot.conf") || abort "! 无法创建连接配置"
+            conf_set PORT "$CHROOT_PORT" "$MODPATH/chroot.conf"
+            conf_set USER root "$MODPATH/chroot.conf"
 
-        #生成随机root密码（不再使用弱密码 root/root）
-        ROOT_PW=$($busybox cat /dev/urandom | $busybox tr -dc 'A-Za-z0-9' | $busybox head -c 12)
-        [ -z "$ROOT_PW" ] && ROOT_PW="chroot$(date +%s)"
-        $busybox chroot $mnt /usr/bin/env -i \
-            PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp \
-            /bin/sh -c "echo 'root:$ROOT_PW' | chpasswd"
+            #配置sshd
+            if [ -f "$mnt/etc/ssh/sshd_config" ]; then
+                sed -i "s/^#*Port .*/Port $CHROOT_PORT/" $mnt/etc/ssh/sshd_config
+                sed -i 's/^#*PasswordAuthentication .*/PasswordAuthentication yes/' $mnt/etc/ssh/sshd_config
+                sed -i 's/^#*PermitRootLogin .*/PermitRootLogin yes/' $mnt/etc/ssh/sshd_config
+                # sftp 子系统：Ubuntu 26.04.1 默认已带，缺失时补上，重复时去重（重复定义会让 sshd 拒绝启动）
+                # 注意 toybox grep 的 BRE 不支持 \+，必须用 grep -E，否则永远判成「缺失」重复追加
+                if grep -qE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config; then
+                    if [ "$(grep -cE '^Subsystem[[:space:]]+sftp' $mnt/etc/ssh/sshd_config)" -gt 1 ]; then
+                        awk '/^Subsystem[[:space:]]+sftp/ { if (seen++) next } { print }' \
+                            $mnt/etc/ssh/sshd_config > $mnt/etc/ssh/sshd_config.new \
+                            && mv $mnt/etc/ssh/sshd_config.new $mnt/etc/ssh/sshd_config
+                    fi
+                else
+                    echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> $mnt/etc/ssh/sshd_config
+                fi
+            fi
 
-        #随机密码写入 module.prop 描述，模块管理器里直接可见
-        #密码存模块安装目录（/data/adb/modules 只有 root 可读，比 sdcard 安全）
-        if [ -f "$MODPATH/module.prop" ]; then
-            sed -i '/^description=/d' "$MODPATH/module.prop" 2>/dev/null
-            CHROOT_IP=$(get_chroot_ip)
-            if [ "$CHROOT_IP" = "127.0.0.1" ]; then CHROOT_TAG="仅本机"; else CHROOT_TAG="局域网"; fi
-            echo "description=连接$CHROOT_IP:$CHROOT_PORT($CHROOT_TAG),用户root,密码:$ROOT_PW［$ROOTFS_LABEL］" >> "$MODPATH/module.prop"
+            #生成随机root密码（不再使用弱密码 root/root）
+            ROOT_PW=$($busybox cat /dev/urandom | $busybox tr -dc 'A-Za-z0-9' | $busybox head -c 12)
+            [ "${#ROOT_PW}" = 12 ] || abort "! 无法生成随机密码"
+            printf 'root:%s\n' "$ROOT_PW" | "$busybox" chroot "$mnt" /usr/bin/env -i \
+                PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR=/tmp \
+                /usr/sbin/chpasswd || abort "! 无法设置初始密码"
+
+            #密码并入 chroot.conf（PASS=），与 PORT/USER 同一份连接配置
+            #chroot.conf 在模块目录内，/data/adb 只有 root 可读；再收紧到 600
+            conf_set PASS "$ROOT_PW" "$MODPATH/chroot.conf" || abort "! 无法保存初始密码"
+            chmod 600 "$MODPATH/chroot.conf" 2>/dev/null
         fi
-        #密码并入 chroot.conf（PASS=），与 PORT/USER 同一份连接配置
-        #chroot.conf 在模块目录内，/data/adb 只有 root 可读；再收紧到 600
-        conf_set PASS "$ROOT_PW" "$MODPATH/chroot.conf"
-        chmod 600 "$MODPATH/chroot.conf" 2>/dev/null
         #清理历史位置（独立密码文件 / chroot 内 / sdcard）
         rm -f "$MODPATH/chroot-password.txt" 2>/dev/null
         rm -f "$mnt/root/.chroot-password.txt" 2>/dev/null
@@ -641,8 +644,7 @@ else
         fi
 
         ui_print "- SFTP 预装完成 (端口 $CHROOT_PORT, 用户 root)"
-        ui_print "- root 密码: $ROOT_PW"
-        ui_print "- 已写入模块描述与 chroot.conf（PASS）"
+        ui_print "- 请在 WebUI 状态页查看连接信息，原有系统密码不重置"
         ui_print "! 登录后请尽快修改密码，建议改用密钥登录"
     fi
 
@@ -672,12 +674,7 @@ else
             [ -n "$_old_pw" ] && conf_set PASS "$_old_pw" "$MODPATH/chroot.conf"
         fi
         rm -f "$MODPATH/chroot-password.txt" 2>/dev/null
-        _old_desc=$(grep '^description=' "$OLD_MODULE/module.prop" 2>/dev/null | head -1)
-        if [ -n "$_old_desc" ] && [ -f "$MODPATH/module.prop" ]; then
-            sed -i '/^description=/d' "$MODPATH/module.prop" 2>/dev/null
-            echo "$_old_desc" >> "$MODPATH/module.prop"
-        fi
-        ui_print "- 已保留旧模块的连接配置与描述"
+        ui_print "- 已保留旧模块的连接配置"
     fi
 fi
 
@@ -727,6 +724,10 @@ set_perm $MODPATH/start-$tar_name.sh 0 0 0755
 set_perm $MODPATH/stop-$tar_name.sh 0 0 0755
 set_perm $MODPATH/uninstall.sh 0 0 0755
 set_perm $MODPATH/functions.sh 0 0 0644
+set_perm $MODPATH/android-profile.sh 0 0 0644
+set_perm $MODPATH/webui-local.sh 0 0 0755
+if [ -f "$MODPATH/chroot.conf" ]; then set_perm "$MODPATH/chroot.conf" 0 0 0600; fi
+if [ -f "$OLD_MODULE/keepawake" ]; then touch "$MODPATH/keepawake"; fi
 set_perm $MODPATH/set.sh 0 0 0755
 if [ "$INSTALL_MODE" != "skip" ] && [ -f "$mnt/usr/bin/set.sh" ]; then
     set_perm $mnt/usr/bin/set.sh 0 0 0755

@@ -45,19 +45,9 @@ export HOME=/root
 export LOGNAME=root
 unset LD_PRELOAD
 
-#停止服务
-echo "正在关闭 SSH Server..."
-$busybox chmod 666 /dev/null 2>/dev/null
-$busybox chroot $mnt /etc/init.d/ssh stop 2>/dev/null
-
-echo "正在关闭 Postgresql..."
-$busybox chroot $mnt /etc/init.d/postgresql stop 2>/dev/null
-
-echo "正在关闭 Apache2..."
-$busybox chroot $mnt /etc/init.d/apache2 stop 2>/dev/null
-
+chroot_power off || bllog '[-] 唤醒锁释放失败'
 #杀掉所有进程
-kill_chroot_pids
+kill_chroot_pids || exit 1
 
 #卸载所有挂载
 echo ""

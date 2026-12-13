@@ -81,8 +81,10 @@ jobs:
               names = z.namelist()
           if bad:
               raise SystemExit('bad zip entry: ' + bad)
-          if len(names) != 37:
-              raise SystemExit(f'expected 37 entries, got {len(names)}')
+          required = {'module.prop', 'customize.sh', 'functions.sh', 'service.sh',
+                      'android-profile.sh', 'webui-local.sh', 'chroot-linux-ubuntu.tar.gz'}
+          if len(names) != len(set(names)) or required.difference(names):
+              raise SystemExit(f'invalid module ZIP; missing: {sorted(required.difference(names))}')
           print('ZIP_OK entries=%d' % len(names))
           PY
           sha256sum "$ZIP" > "checksums-$UBUNTU_BASE_VERSION.txt"

@@ -106,6 +106,7 @@ stop_and_unmount() {
         mnt="$MNT"
         # shellcheck disable=SC1091
         . "$M/functions.sh"
+        chroot_power off >/dev/null 2>&1 || blog "wake unlock failed"
         kill_chroot_pids >/dev/null 2>&1
         blog "stop_and_unmount: chroot processes killed"
         unmount_linux_chroot >/dev/null 2>&1

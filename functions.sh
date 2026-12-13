@@ -167,22 +167,40 @@ mount_emulated_storage_retry() {
     _retry_with_backoff "emulated storage挂载" mount_emulated_storage
 }
 
-#设置DNS
+# 保留用户配置；仅初始化缺失或空的普通文件，不跟随符号链接。
+init_guest_file() {
+    local dst="$1" tmp
+    [ ! -L "$dst" ] || return 0
+    if [ -e "$dst" ]; then
+        [ -f "$dst" ] && [ ! -s "$dst" ] || return 0
+    fi
+    tmp=$("$busybox" mktemp "$dst.cl.XXXXXX") || return 1
+    if cat > "$tmp" && chmod 0644 "$tmp" && [ ! -L "$dst" ] && [ ! -s "$dst" ] && mv -f "$tmp" "$dst"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
 setup_dns() {
-    rm -f $mnt/etc/resolv.conf
-    touch $mnt/etc/resolv.conf
+    init_guest_file "$mnt/etc/resolv.conf" <<'DNS'
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+nameserver 1.1.1.1
+options no-aaaa
+DNS
+}
 
-    # 国内DNS (优先)
-    echo "nameserver 223.5.5.5" >> $mnt/etc/resolv.conf        # 阿里DNS
-    echo "nameserver 119.29.29.29" >> $mnt/etc/resolv.conf      # 腾讯DNS
-    echo "nameserver 114.114.114.114" >> $mnt/etc/resolv.conf   # 114 DNS
-
-    # 国际DNS (备用)
-    echo "nameserver 8.8.8.8" >> $mnt/etc/resolv.conf           # Google
-    echo "nameserver 1.1.1.1" >> $mnt/etc/resolv.conf           # Cloudflare
-
-    chmod 644 $mnt/etc/resolv.conf
-    bllog "[+] DNS已配置"
+prepare_guest_defaults() {
+    [ -d "$mnt/etc" ] && [ ! -L "$mnt/etc" ] || return 1
+    setup_dns || return 1
+    init_guest_file "$mnt/etc/hosts" <<'HOSTS' || return 1
+127.0.0.1 localhost
+::1 localhost ip6-localhost ip6-loopback
+HOSTS
+    [ ! -L "$mnt/etc/profile.d" ] || return 1
+    mkdir -p "$mnt/etc/profile.d" || return 1
+    init_guest_file "$mnt/etc/profile.d/zz-chroot-android.sh" < "$MODULE_DIR/android-profile.sh"
 }
 
 #设置中文语言环境
@@ -258,21 +276,24 @@ chroot_conf_set() {
     local _key="$1" _val="$2" _mp _tmp
     _mp="${MODULE_DIR:-$MODPATH}/chroot.conf"
     mkdir -p "$(dirname "$_mp")" 2>/dev/null
-    touch "$_mp" 2>/dev/null
-    _tmp="$_mp.tmp.$$"
+    [ ! -L "$_mp" ] || return 1
+    (umask 077; touch "$_mp") || return 1
+    _tmp=$("$busybox" mktemp "$_mp.tmp.XXXXXX") || return 1
     awk -v k="$_key" -v v="$_val" '
         index($0, k "=") == 1 { print k "=" v; done = 1; next }
         { print }
         END { if (!done) print k "=" v }
     ' "$_mp" > "$_tmp" 2>/dev/null && mv "$_tmp" "$_mp"
+    local _status=$?
     rm -f "$_tmp" 2>/dev/null
+    return "$_status"
 }
 
 # 取 SSH 端口；chroot.conf 缺失时现场随机生成并写回（不设固定兜底端口）
 chroot_port_ensure() {
     local _p="" _raw="" _try=0
     _p=$(chroot_conf_get PORT)
-    if [ -n "$_p" ]; then echo "$_p"; return 0; fi
+    if [ -n "$_p" ]; then valid_ssh_port "$_p" || return 1; echo "$_p"; return 0; fi
     while [ $_try -lt 8 ]; do
         _raw=$($busybox od -An -N2 -tu2 /dev/urandom 2>/dev/null | $busybox tr -d ' \n')
         case "$_raw" in ''|*[!0-9]*) _raw=$(( $(date +%s) % 40000 )) ;; esac
@@ -281,28 +302,24 @@ chroot_port_ensure() {
         _try=$((_try + 1))
     done
     [ -n "$_p" ] || _p=$(( $(date +%s) % 40000 + 20000 ))
-    chroot_conf_set PORT "$_p"
+    chroot_conf_set PORT "$_p" || return 1
     echo "$_p"
 }
 
-# 按当前网络更新 module.prop 描述里的连接信息（IP:端口 + 密码）
-# 用法：update_module_desc <port> [ip]
 update_module_desc() {
-    local _port="$1" _ip="$2" _pw="" _mp="" _tag=""
+    local _port="$1" _ip="$2" _mp _tag _os _tmp _desc
     _mp="${MODULE_DIR:-$MODPATH}/module.prop"
-    [ -f "$_mp" ] || return 0
-    [ -z "$_ip" ] && _ip=$(get_device_ip)
-    #密码从 chroot.conf 的 PASS= 读（与 PORT/USER 同一份连接配置）
-    _pw=$(chroot_conf_get PASS)
-    [ -z "$_pw" ] && _pw="未设置（见 chroot.conf）"
-    if [ "$_ip" = "127.0.0.1" ]; then _tag="仅本机"; else _tag="局域网"; fi
-    _os=""
-    [ -f /data/local/linux/rootfs-version.txt ] && _os=$($busybox cat /data/local/linux/rootfs-version.txt 2>/dev/null | $busybox tr -d ' \r\n')
-    [ -z "$_os" ] && [ -f "${MODULE_DIR:-$MODPATH}/rootfs-version.txt" ] && _os=$($busybox cat "${MODULE_DIR:-$MODPATH}/rootfs-version.txt" 2>/dev/null | $busybox tr -d ' \r\n')
-    [ -z "$_os" ] && [ -r /data/local/linux/ubuntu/etc/os-release ] && _os=$($busybox grep '^PRETTY_NAME=' /data/local/linux/ubuntu/etc/os-release 2>/dev/null | $busybox head -1 | $busybox cut -d= -f2- | $busybox tr -d '"')
-    [ -z "$_os" ] && _os="Ubuntu 26.04.1 LTS arm64"
-    $busybox sed -i '/^description=/d' "$_mp" 2>/dev/null
-    echo "description=连接$_ip:$_port($_tag),用户root,密码:$_pw［$_os］" >> "$_mp"
+    [ -f "$_mp" ] && [ ! -L "$_mp" ] || return 1
+    [ -n "$_ip" ] || _ip=$(get_device_ip)
+    if [ "$_ip" = 127.0.0.1 ]; then _tag=本机地址; else _tag=局域网; fi
+    _os=$(head -n 1 /data/local/linux/rootfs-version.txt 2>/dev/null)
+    [ -n "$_os" ] || _os=$(head -n 1 "$MODULE_DIR/rootfs-version.txt" 2>/dev/null)
+    _desc="description=SSH $_ip:$_port ($_tag) · ${_os:-Ubuntu} · 账号管理见 WebUI"
+    grep -Fxq "$_desc" "$_mp" && return 0
+    _tmp=$("$busybox" mktemp "$_mp.tmp.XXXXXX") || return 1
+    if sed '/^description=/d' "$_mp" > "$_tmp" && printf '%s\n' "$_desc" >> "$_tmp" && chmod 0644 "$_tmp" && mv -f "$_tmp" "$_mp"; then return 0; fi
+    rm -f "$_tmp"
+    return 1
 }
 
 #==================== /data 挂载策略 ===================
@@ -587,9 +604,6 @@ mount_linux_chroot() {
 
     mkdir -p $mnt/data $mnt/vendor $mnt/odm $mnt/linkerconfig $mnt/storage/emulated/0
 
-    # DNS
-    setup_dns
-
     # 检查root
     f_checkforroot
 
@@ -728,53 +742,6 @@ mount_linux_chroot() {
     # /storage/emulated/0
     mount_emulated_storage_retry
 
-    # 时区
-    setup_timezone
-
-    # 语言环境
-    setup_locale
-
-    # Android环境变量写入profile
-    sed "/export ANDROID_DATA=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_DATA=\"/data\"" >> "$mnt/etc/profile"
-
-    sed "/export ANDROID_ROOT=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_ROOT=\"/system\"" >> "$mnt/etc/profile"
-
-    sed "/export ANDROID_ART_ROOT=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_ART_ROOT=\"/apex/com.android.art\"" >> "$mnt/etc/profile"
-
-    sed "/export ANDROID_RUNTIME_ROOT=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_RUNTIME_ROOT=\"/apex/com.android.runtime\"" >> "$mnt/etc/profile"
-
-    sed "/export ANDROID_I18N_ROOT=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_I18N_ROOT=\"/apex/com.android.i18n\"" >> "$mnt/etc/profile"
-
-    sed "/export ANDROID_TZDATA_ROOT=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export ANDROID_TZDATA_ROOT=\"/apex/com.android.tzdata\"" >> "$mnt/etc/profile"
-
-    sed "/export BOOTCLASSPATH=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export BOOTCLASSPATH=\"/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/system/framework/telephony-ext.jar:/apex/com.android.appsearch/javalib/framework-appsearch.jar:/apex/com.android.conscrypt/javalib/conscrypt.jar:/apex/com.android.ipsec/javalib/android.net.ipsec.ike.jar:/apex/com.android.media/javalib/updatable-media.jar:/apex/com.android.mediaprovider/javalib/framework-mediaprovider.jar:/apex/com.android.os.statsd/javalib/framework-statsd.jar:/apex/com.android.permission/javalib/framework-permission.jar:/apex/com.android.permission/javalib/framework-permission-s.jar:/apex/com.android.scheduling/javalib/framework-scheduling.jar:/apex/com.android.sdkext/javalib/framework-sdkextensions.jar:/apex/com.android.tethering/javalib/framework-connectivity.jar:/apex/com.android.tethering/javalib/framework-tethering.jar:/apex/com.android.wifi/javalib/framework-wifi.jar\"" >> "$mnt/etc/profile"
-
-    sed "/export DEX2OATBOOTCLASSPATH=/d" -i "$mnt/etc/profile" 2>/dev/null
-    echo "export DEX2OATBOOTCLASSPATH=\"/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/system/framework/telephony-ext.jar\"" >> "$mnt/etc/profile"
-
-    # Android 工具链加入 PATH（pm/am/settings 是 shell 脚本，内部调用 cmd）
-    if [ -f "$mnt/etc/profile" ]; then
-        if ! grep -q '^# ChrootLinux: android tools$' "$mnt/etc/profile"; then
-            {
-                echo '# ChrootLinux: android tools'
-                echo 'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"'
-            } >> "$mnt/etc/profile"
-        fi
-    fi
-
-    # 网络设置
-    $busybox sysctl -w net.ipv4.ip_forward=1 2>/dev/null
-    if [ ! -L "$mnt/etc/hosts" ] && [ ! -s "$mnt/etc/hosts" ]; then
-        printf '%s\n' '127.0.0.1 localhost' '::1 localhost ip6-localhost ip6-loopback' > "$mnt/etc/hosts"
-    fi
-
     bllog "[+] 所有挂载完成"
 }
 
@@ -823,26 +790,28 @@ unmount_linux_chroot() {
     fi
 }
 
-#杀掉所有chroot进程
+# 仅停止本 rootfs 内的进程。再次发信号前复查 root，先给服务退出时间。
 kill_chroot_pids() {
-    bllog "[!] 正在终止所有Linux进程..."
-    local pids=""
-    local pid=""
-    for p in /proc/[0-9]*; do
-        pid=${p#/proc/}
-        # 跳过自身，避免把自己也 kill 掉
-        [ "$pid" = "$$" ] && continue
-        # 进程根目录指向 chroot 挂载点即视为 chroot 内进程
-        if [ "$(readlink "$p/root" 2>/dev/null)" = "$mnt" ]; then
-            pids="$pids $pid"
-        fi
+    local path pid left="" n next
+    case "$mnt" in /data/local/linux/ubuntu|/data/local/linux/chroot-linux-ubuntu) ;; *) return 1 ;; esac
+    for path in /proc/[0-9]*; do
+        pid=${path##*/}
+        [ "$pid" != 1 ] && [ "$pid" != "$$" ] || continue
+        [ "$(readlink "$path/root" 2>/dev/null)" = "$mnt" ] || continue
+        kill -TERM "$pid" 2>/dev/null && left="$left $pid"
     done
-    if [ -n "$pids" ]; then
-        bllog "[*] 终止进程:$pids"
-        kill -9 $pids 2>/dev/null
-    else
-        bllog "[*] 未发现 chroot 进程"
-    fi
+    for n in 1 2 3 4 5; do
+        [ -n "$left" ] || break
+        sleep 1; next=""
+        for pid in $left; do
+            if [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$mnt" ]; then next="$next $pid"; fi
+        done
+        left="$next"
+    done
+    for pid in $left; do
+        [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$mnt" ] && kill -KILL "$pid" 2>/dev/null
+    done
+    return 0
 }
 
 #Sysfile创建
@@ -867,4 +836,81 @@ create_chroot_fd() {
     [ -e "$_dev/stdin" ]  || ln -sfn /proc/self/fd/0 "$_dev/stdin"  2>/dev/null
     [ -e "$_dev/stdout" ] || ln -sfn /proc/self/fd/1 "$_dev/stdout" 2>/dev/null
     [ -e "$_dev/stderr" ] || ln -sfn /proc/self/fd/2 "$_dev/stderr" 2>/dev/null
+}
+
+
+valid_ssh_port() {
+    case "$1" in ''|0*|*[!0-9]*|??????*) return 1 ;; esac
+    [ "$1" -le 65535 ]
+}
+
+# 只认本 rootfs 的 sshd 进程实际持有的监听套接字。
+chroot_sshd_pid() {
+    local porthex sockets pid fd link inode
+    valid_ssh_port "$1" || return 1
+    porthex=$(printf '%04X' "$1")
+    sockets=$(awk -v p=":$porthex" '$4=="0A" && $2 ~ (p "$") {print $10}' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+    [ -n "$sockets" ] || return 1
+    for pid in $("$busybox" pidof sshd 2>/dev/null); do
+        [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$mnt" ] || continue
+        [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$mnt/usr/sbin/sshd" ] || continue
+        for fd in /proc/"$pid"/fd/*; do
+            link=$(readlink "$fd" 2>/dev/null)
+            for inode in $sockets; do
+                if [ "$link" = "socket:[$inode]" ]; then echo "$pid"; return 0; fi
+            done
+        done
+    done
+    return 1
+}
+
+chroot_power() {
+    local name=ChrootLinux.keepawake
+    if [ "$1" = on ]; then
+        grep -qw "$name" /sys/power/wake_lock 2>/dev/null && return 0
+        printf '%s\n' "$name" > /sys/power/wake_lock
+    elif grep -qw "$name" /sys/power/wake_lock 2>/dev/null; then
+        printf '%s\n' "$name" > /sys/power/wake_unlock
+    fi
+}
+
+apply_chroot_power() {
+    if [ -f "$MODULE_DIR/keepawake" ]; then chroot_power on; else chroot_power off; fi
+}
+
+guest_exec() {
+    "$busybox" chroot "$mnt" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp "$@"
+}
+
+start_guest_sshd() {
+    local i existing
+    valid_ssh_port "$PORT" || return 1
+    mkdir -p "$mnt/run/sshd" "$mnt/var/log" "$mnt/tmp" || return 1
+    chmod 755 "$mnt/run/sshd" || return 1
+    chmod 1777 "$mnt/tmp" || return 1
+    [ -f "$mnt/etc/ssh/sshd_config" ] || { bllog '[-] 缺少 sshd_config'; return 1; }
+    if [ ! -s "$mnt/etc/ssh/ssh_host_ed25519_key" ] && [ ! -s "$mnt/etc/ssh/ssh_host_rsa_key" ] && [ ! -s "$mnt/etc/ssh/ssh_host_ecdsa_key" ]; then
+        guest_exec /usr/bin/ssh-keygen -A || return 1
+    fi
+    guest_exec /usr/sbin/sshd -t -p "$PORT" || return 1
+    existing=$(chroot_sshd_pid "$PORT") && { bllog "[+] 复用现有 SSH 监听进程 PID=$existing"; return 0; }
+    guest_exec /usr/sbin/sshd -p "$PORT" -E /var/log/sshd.log || return 1
+    for i in 1 2 3 4 5; do
+        if chroot_sshd_pid "$PORT" >/dev/null; then bllog '[+] SSH 已启动'; return 0; fi
+        sleep 1
+    done
+    bllog '[-] SSH 未监听，请检查 /var/log/sshd.log'
+    return 1
+}
+
+start_chroot_services() {
+    local d ready=1
+    [ -x "$mnt/usr/sbin/sshd" ] || { bllog '[-] 缺少 OpenSSH Server'; return 1; }
+    for d in dev proc sys run system root; do _is_mounted "$mnt/$d" || ready=0; done
+    if [ "$ready" != 1 ]; then mount_linux_chroot || return 1; fi
+    for d in dev proc sys run; do _is_mounted "$mnt/$d" || { bllog "[-] 未挂载 $d"; return 1; }; done
+    prepare_guest_defaults || return 1
+    start_guest_sshd || return 1
+    apply_chroot_power || bllog '[-] 唤醒锁设置失败'
+    return 0
 }

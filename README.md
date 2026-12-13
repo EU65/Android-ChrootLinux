@@ -6,11 +6,13 @@
 - 共享 Android 内核与 binder，无 proot 拦截开销
 - rootfs 可整体替换，用户数据放在 rootfs 之外，升级不丢
 
+启动时保留已有 DNS、hosts、时区、语言与 SSH 配置。Android 工具环境由 `/etc/profile.d/zz-chroot-android.sh` 提供。运行时保持唤醒默认关闭，不禁用 Android Doze，不改宿主机名或 IP 转发设置。
+
 ## 特性
 
 - 持久化：`/root`、`/workspace`、`/usr/local`、`/opt` 绑定到 `/data/local/linux/` 下，重装不丢
 - SSH host key 跨重装保留，客户端不会报指纹变更
-- 端口随机（20000–59999）、root 密码 12 位随机；连接信息（`PORT`/`USER`/`PASS`）统一存 `chroot.conf`，模块描述由它渲染
+- 端口随机（20000–59999）、root 密码 12 位随机；连接信息（`PORT`/`USER`/`PASS`）统一存 `chroot.conf`，模块描述不含密码
 - 密码可随时在 WebUI 里改（状态页「密码」行右侧「修改」），改完立即生效、无需重启 SSH
 - `/data` 白名单挂载：应用目录只读，仅 `media`、`local/tmp` 可写
 - chroot 内自动补 `/dev/fd` 与 `/dev/stdin|stdout|stderr` 软链（`/dev` 是 tmpfs，重启重建后由 `create_chroot_fd` 补回，Ghidra、bash 进程替换等依赖它）
@@ -28,7 +30,7 @@
 ## 安装
 
 1. 在 KernelSU / Magisk / APatch 中安装 `ChrootLinux-Ubuntu24.04.5-LTS-arm64.zip`（Ubuntu 24.04.5 LTS）或 `ChrootLinux-Ubuntu26.04.1-LTS-arm64.zip`（Ubuntu 26.04.1 LTS）
-2. 安装完成后，模块描述里会显示 `连接<IP>:<端口>,用户root,密码:<密码>`（同一份连接信息保存在模块目录的 `chroot.conf`）
+2. 在 WebUI 的「状态」页按需查看或复制初始密码，显示 15 秒后隐藏。无 WebUI 时，使用 root 查看模块目录下权限为 `0600` 的 `chroot.conf`。系统内自行改密后，保存的密码可能已过期。
 3. 连接：
 
 ```sh
@@ -43,7 +45,7 @@ sftp -P <端口> root@<IP>
 | 页签 | 内容 |
 |---|---|
 | 仪表盘 | CPU / GPU / 内存 / 存储四条曲线（最近 2 分钟）+ 实时卡片（CPU / GPU / 内存 / 存储 / 磁盘 I/O / 网络）+ SoC / 温度 / 负载 / 开机时长 |
-| 状态 | 连接地址、用户名密码、系统版本、挂载点、RootFS 备份、SSH 日志 |
+| 状态 | 连接地址、按需查看密码、保持唤醒开关、系统版本、挂载点、RootFS 备份、SSH 日志 |
 | 文件 | 浏览 chroot 目录，预览/编辑/新建/重命名/删除/上传 |
 | 进程 | chroot 内或全部进程列表，选中后结束进程 |
 
