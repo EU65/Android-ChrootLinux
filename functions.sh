@@ -406,7 +406,9 @@ update_module_desc() {
     _mp="${MODULE_DIR:-$MODPATH}/module.prop"
     [ -f "$_mp" ] && [ ! -L "$_mp" ] || return 1
     [ -n "$_ip" ] || _ip=$(get_device_ip)
-    if [ "$_ip" = 127.0.0.1 ]; then _tag=本机地址; else _tag=局域网; fi
+    if ssh_local_only; then
+        _ip=127.0.0.1 _tag=仅本机
+    elif [ "$_ip" = 127.0.0.1 ]; then _tag=本机地址; else _tag=局域网; fi
     _os=$(head -n 1 /data/local/linux/rootfs-version.txt 2>/dev/null)
     [ -n "$_os" ] || _os=$(head -n 1 "$MODULE_DIR/rootfs-version.txt" 2>/dev/null)
     _desc="description=SSH $_ip:$_port ($_tag) · ${_os:-Ubuntu} · 账号管理见 WebUI"
@@ -985,8 +987,37 @@ guest_exec() {
     "$busybox" chroot "$mnt" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp "$@"
 }
 
+# 仅本机模式：监听 127.0.0.1，不接受局域网连接。开关文件存在即生效。
+ssh_local_only() {
+    [ -f "$MODULE_DIR/local_only" ]
+}
+
+ssh_bind_address() {
+    if ssh_local_only; then printf '127.0.0.1'; else printf '0.0.0.0'; fi
+}
+
+# 该监听套接字是否只绑定回环地址。
+# 该 sshd 的监听地址：只绑回环输出 127.0.0.1，全部网卡输出 0.0.0.0。
+# 用 ls -l 读 fd，避免 busybox readlink 不支持通配符。
+chroot_sshd_bind() {
+    local pid="$1" proto inode addr
+    [ -d "/proc/$pid/fd" ] || return 1
+    for inode in $(ls -l "/proc/$pid/fd" 2>/dev/null | sed -n 's/.*socket:\[\([0-9][0-9]*\)\].*/\1/p'); do
+        for proto in tcp tcp6; do
+            addr=$(awk -v ino="$inode" 'NR > 1 && $10 == ino { print $2; exit }' "/proc/net/$proto" 2>/dev/null)
+            [ -n "$addr" ] || continue
+            case "${addr%%:*}" in
+                0100007F|00000000000000000000000001000000) echo 127.0.0.1; return 0 ;;
+                00000000|00000000000000000000000000000000) echo 0.0.0.0; return 0 ;;
+            esac
+        done
+    done
+    return 1
+}
+
 start_guest_sshd() {
-    local i existing
+    local i existing bind
+    bind=$(ssh_bind_address) || return 1
     valid_ssh_port "$PORT" || return 1
     mkdir -p "$mnt/run/sshd" "$mnt/var/log" "$mnt/tmp" || return 1
     chmod 755 "$mnt/run/sshd" || return 1
@@ -997,13 +1028,32 @@ start_guest_sshd() {
     fi
     cl_host_identity || return 1
     guest_exec /usr/sbin/sshd -t -p "$PORT" || return 1
-    existing=$(chroot_sshd_pid "$PORT") && { bllog "[+] 复用现有 SSH 监听进程 PID=$existing"; return 0; }
-    guest_exec /usr/sbin/sshd -p "$PORT" -E /var/log/sshd.log 9>&- || return 1
+    if existing=$(chroot_sshd_pid "$PORT"); then
+        if [ "$(chroot_sshd_bind "$existing")" = "$bind" ]; then
+            bllog "[+] 复用现有 SSH 监听进程 PID=$existing"
+            return 0
+        fi
+        bllog '[*] 监听地址已改变，重启 SSH 以应用设置'
+        stop_guest_sshd "$PORT" || return 1
+    fi
+    guest_exec /usr/sbin/sshd -p "$PORT" -o "ListenAddress=$bind" -E /var/log/sshd.log || return 1
     for i in 1 2 3 4 5; do
         if chroot_sshd_pid "$PORT" >/dev/null; then bllog '[+] SSH 已启动'; return 0; fi
         sleep 1
     done
     bllog '[-] SSH 未监听，请检查 /var/log/sshd.log'
+    return 1
+}
+
+# 只停止本 rootfs 的 sshd，不影响其他 SSH 服务。
+stop_guest_sshd() {
+    local pid i
+    pid=$(chroot_sshd_pid "$1") || return 0
+    kill -TERM "$pid" 2>/dev/null || return 1
+    for i in 1 2 3 4 5; do
+        chroot_sshd_pid "$1" >/dev/null || return 0
+        sleep 1
+    done
     return 1
 }
 

@@ -17,6 +17,15 @@ case "$1" in
     off)
         chroot_power off || exit 1
         rm -f "$MODULE_DIR/keepawake" || exit 1 ;;
+    local-on|local-off)
+        # 运行中切换需重启 SSH 才能改变监听地址；这里只记录开关。
+        if [ "$1" = local-on ]; then
+            touch "$MODULE_DIR/local_only" || exit 1
+        else
+            rm -f "$MODULE_DIR/local_only" || exit 1
+        fi ;;
+    autostart-on|autostart-off)
+        if [ "$1" = autostart-off ]; then touch "$MODULE_DIR/autostart_off"; else rm -f "$MODULE_DIR/autostart_off"; fi ;;
     *) exit 1 ;;
 esac
 echo OK

@@ -57,6 +57,12 @@ if [ "$STORAGE_READY" -eq 0 ]; then
     bllog "[-] 存储未就绪，尝试继续挂载"
 fi
 
+# 开机自启动开关：存在 autostart_off 时只加载模块，不拉起动服务。
+if [ -f "$MODULE_DIR/autostart_off" ]; then
+    bllog '[*] 已关闭开机自启动，跳过启动'
+    exit 0
+fi
+
 cl_lock || { bllog '[-] 另一项操作正在运行或无法加锁'; exit 1; }
 PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 unset LD_PRELOAD PREFIX

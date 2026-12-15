@@ -400,6 +400,8 @@
     <section class="glass card">
       <div class="row pwwrap"><span>用户名</span><b id="user">root</b><span class="rowbtns"><button class="btn mini" id="btn-copy-user">复制</button></span></div>
       <div class="row pwwrap"><span>密码</span><b id="pw">••••••</b><span class="rowbtns"><button class="btn mini" id="btn-reveal">查看</button><button class="btn mini" id="btn-copy">复制</button><button class="btn mini" id="btn-pw-edit">修改</button></span></div>
+      <div class="row"><span>仅本机 SSH</span><b id="local-state">关闭</b><button class="btn mini" id="btn-local">开启</button></div>
+      <div class="row"><span>开机自动启动</span><b id="auto-state">开启</b><button class="btn mini" id="btn-auto">关闭</button></div>
       <div class="row"><span>运行时保持唤醒</span><b id="keep-state">关闭</b><button class="btn mini" id="btn-keep">开启</button></div>
       <div class="row"><span>系统版本</span><b id="osver">—</b></div>
       <div class="row"><span>挂载点</span><b id="mnt">—</b><button class="btn mini" id="btn-mounts">查看</button></div>
@@ -779,6 +781,10 @@
     el("port-v").textContent = port;
     el("port-v").dataset.port = port;
     el("port-v-alt").textContent = port;
+    el("local-state").textContent = s.LOCAL === "1" ? "已启用" : "关闭";
+    el("btn-local").textContent = s.LOCAL === "1" ? "关闭" : "开启";
+    el("auto-state").textContent = s.AUTO === "1" ? "已开启" : "关闭";
+    el("btn-auto").textContent = s.AUTO === "1" ? "关闭" : "开启";
     el("keep-state").textContent = s.KEEP === "1" ? "已开启" : "关闭";
     el("btn-keep").textContent = s.KEEP === "1" ? "关闭" : "开启";
     el("btn-keep").dataset.enabled = s.KEEP;
@@ -848,6 +854,26 @@
       toast(String(raw || "").trim() === "OK" ? "已更新唤醒设置" : "无法更新唤醒设置");
       await refresh();
     } finally { this.disabled = false; }
+  };
+  async function setSwitch(cmd, okMsg) {
+    var raw = await sh(scriptCall("webui-local.sh", cmd));
+    toast(String(raw || "").trim() === "OK" ? okMsg : "设置未生效");
+    await refresh(true);
+  }
+  el("btn-local").onclick = async function () {
+    if (blocked()) return;
+    var enable = status.LOCAL !== "1";
+    if (enable && !(await confirmBox("仅本机模式只接受 127.0.0.1 连接；局域网会话会在 SSH 重启后断开。确认开启？"))) return;
+    setBusy(true);
+    try { await setSwitch(enable ? "local-on" : "local-off", enable ? "已启用仅本机，重启 SSH 后生效" : "已关闭仅本机限制，重启 SSH 后生效"); }
+    finally { setBusy(false); }
+  };
+  el("btn-auto").onclick = async function () {
+    if (blocked()) return;
+    var enable = status.AUTO !== "1";
+    setBusy(true);
+    try { await setSwitch(enable ? "autostart-on" : "autostart-off", enable ? "已开启开机自启动" : "已关闭开机自启动"); }
+    finally { setBusy(false); }
   };
   el("btn-copy-user").onclick = function () { copyText(el("user").dataset.user, "用户名已复制"); };
 

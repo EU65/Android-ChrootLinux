@@ -36,6 +36,10 @@ R=0
 chroot_sshd_pid "$P" >/dev/null && R=1
 KEEP=0
 [ ! -f "$M/keepawake" ] || KEEP=1
+LOCAL=0
+[ ! -f "$M/local_only" ] || LOCAL=1
+AUTO=1
+[ ! -f "$M/autostart_off" ] || AUTO=0
 
 # 仅统计根目录本身及其子挂载；读取失败不能当作已全部卸载。
 N=$(awk -v base="$mnt" '$2 == base || index($2, base "/") == 1 { n++ } END { print n+0 }' /proc/mounts 2>/dev/null) || exit 1
@@ -51,6 +55,8 @@ BUSY=$BUSY
 PORT=$P
 USER=$U
 KEEP=$KEEP
+LOCAL=$LOCAL
+AUTO=$AUTO
 LAN=$LAN
 MNT=$N
 OS=$OS"
