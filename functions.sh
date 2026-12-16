@@ -214,6 +214,10 @@ HOSTS
     [ ! -L "$mnt/etc/profile.d" ] || return 1
     mkdir -p "$mnt/etc/profile.d" || return 1
     init_guest_file "$mnt/etc/profile.d/zz-chroot-android.sh" < "$MODULE_DIR/android-profile.sh"
+    # 自定义开机服务脚本挂进持久目录，供 start_guest_autostart 调用
+    mkdir -p "$LINUX_DIR/autostart" "$mnt/run/chrootlinux" || return 1
+    [ ! -L "$mnt/run/chrootlinux" ] || return 1
+    _is_mounted "$mnt/run/chrootlinux" || "$busybox" mount -o bind "$LINUX_DIR/autostart" "$mnt/run/chrootlinux"
 }
 
 #设置中文语言环境
@@ -666,6 +670,7 @@ unmount_linux_chroot() {
         _is_mounted "$mnt/dev/$d" && $busybox umount "$mnt/dev/$d" 2>/dev/null && echo "unmounted dev/$d"
     done
     $busybox umount $mnt/dev 2>/dev/null && echo "unmounted dev"
+    _is_mounted "$mnt/run/chrootlinux" && "$busybox" umount "$mnt/run/chrootlinux" 2>/dev/null
     for d in sysrq-trigger sys; do _is_mounted "$mnt/proc/$d" && "$busybox" umount "$mnt/proc/$d"; done
     $busybox umount $mnt/proc 2>/dev/null && echo "unmounted proc"
     $busybox umount $mnt/sys 2>/dev/null && echo "unmounted sys"
@@ -802,6 +807,27 @@ guest_exec() {
     "$busybox" chroot "$mnt" /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp "$@"
 }
 
+# 用户自定义开机服务：只在启动时尝试一次，失败不影响 SSH。
+# 目录放在持久区，重装 rootfs 不丢；只执行普通可执行文件，不用 sh 解释。
+GUEST_AUTOSTART_DIR="$LINUX_DIR/autostart"
+start_guest_autostart() {
+    local f name
+    [ -d "$GUEST_AUTOSTART_DIR" ] && [ ! -L "$GUEST_AUTOSTART_DIR" ] || return 0
+    mkdir -p "$mnt/run/chrootlinux" "$mnt/var/log" || return 1
+    for f in "$GUEST_AUTOSTART_DIR"/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        name=${f##*/}
+        case "$name" in ''|.*) continue ;; esac
+        [ -x "$f" ] || continue
+        bllog "[*] 启动自定义服务：$name"
+        "$busybox" chroot "$mnt" /usr/bin/env -i \
+            PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
+            "/run/chrootlinux/$name" </dev/null >>"$mnt/var/log/autostart.log" 2>&1 || return 1
+    done
+    return 0
+}
+
 # 仅本机模式：监听 127.0.0.1，不接受局域网连接。开关文件存在即生效。
 ssh_local_only() {
     [ -f "$MODULE_DIR/local_only" ]
@@ -884,6 +910,7 @@ start_chroot_services() {
     cl_persist_ready || { bllog '[-] 持久目录未正确挂载，拒绝启动'; return 1; }
     cl_migrate_apt "$mnt" && prepare_guest_defaults || return 1
     start_guest_sshd || return 1
+    start_guest_autostart || bllog '[-] 部分自定义服务启动失败'
     apply_chroot_power || bllog '[-] 唤醒锁设置失败'
     return 0
 }
