@@ -103,7 +103,8 @@
   /* 进程页 */
   .pbar-warn{font-size:11px;color:var(--dim);margin:0 2px 10px;line-height:1.5}
   /* 走文档流：底部导航收起时按钮不会悬在半空，也不会压住列表末项。 */
-  .pkill{display:flex;gap:8px;padding:10px 0 0}
+  .pkill{display:flex;justify-content:flex-end;gap:8px;padding:8px 0 0}
+  .pkill .btn.mini{padding:7px 12px;font-size:12px}
 
   .card{padding:4px 16px;margin-bottom:14px}
   .row{display:flex;align-items:center;gap:10px;padding:13px 0;border-bottom:1px solid rgba(255,255,255,.07)}
@@ -301,6 +302,7 @@
     overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}
   .pitem{padding:13px 5px;gap:6px 10px;align-items:center}
   #page-procs .plist .empty{padding:30px 10px;text-align:center;color:var(--dim);font-size:13px}
+  #page-procs .plist .pitem:last-child{padding-bottom:16px}
   .pmore{display:none;width:100%;margin:10px 0 0;padding:12px;font-size:13px;
     background:rgba(255,255,255,.06);color:#cfdcf0;border:1px solid var(--stroke);border-radius:14px}
   .pmore.on{display:block}
@@ -311,7 +313,6 @@
   .pstate{align-self:center;white-space:nowrap;line-height:16px;font-size:11px;padding:2px 8px}
   .pdetail{white-space:pre-line;grid-column:1/-1;display:none;font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:#b6c6df}
   .pitem.sel .pdetail{display:block}
-  #p-note{margin:8px 2px 0}
   #page-status .row:not(.pwwrap)>span:first-child{flex:0 0 7em}
   #page-status .row:not(.pwwrap)>b{min-width:0;overflow-wrap:anywhere;word-break:normal}
   #page-status .row>.btn{flex:none;white-space:nowrap}
@@ -461,10 +462,7 @@
       <div class="plist" id="plist"><div class="empty">加载中…</div></div>
     </section>
     <button class="pmore" id="p-more">显示更多</button>
-    <p class="hint" id="p-note">点选进程可查看详情。</p>
-    <div class="pkill" hidden>
-      <button class="btn danger" id="p-kill" disabled style="flex:1">结束所选进程</button>
-    </div>
+    <div class="pkill" id="p-killbox" hidden><button class="btn danger mini" id="p-kill" disabled>结束进程</button></div>
 
   </div>
 
@@ -1341,10 +1339,9 @@
   function setScope(s) {
     if (procScope === s && procRows.length) return;
     procScope = s;
-    el("p-note").textContent = s === "all" ? "包含 Android 系统进程，结束后可能影响手机运行。" : "点选进程可查看详情。";
     el("p-scope-chroot").classList.toggle("primary", s === "chroot");
     el("p-scope-all").classList.toggle("primary", s === "all");
-    procSel = null; el("p-kill").parentNode.hidden = true;
+    procSel = null; el("p-killbox").hidden = true;
     procEls = {};
     procRows = [];
     procLimit = PROC_PAGE;
@@ -1431,6 +1428,7 @@
       if (e.state.className !== cls) e.state.className = cls;
       var sel = (procSel === r.pid);
       if (e.root.classList.contains("sel") !== sel) e.root.classList.toggle("sel", sel);
+      if (sel && el("p-killbox").parentNode !== e.detail) e.detail.appendChild(el("p-killbox"));
       if (box.children[i] !== e.root) box.insertBefore(e.root, box.children[i] || null);
       if (i === 0) e.root.dataset.first = "1";
     }
@@ -1455,12 +1453,19 @@
 
   /* 事件委托：列表刷新不会把点击吃掉 */
   el("plist").addEventListener("click", function (ev) {
+    if (ev.target.closest && ev.target.closest(".pdetail")) return;
     var t = ev.target;
     while (t && t !== this && !(t.classList && t.classList.contains("pitem"))) t = t.parentNode;
     if (!t || !t.classList || !t.classList.contains("pitem")) return;
     var pid = t.dataset.pid;
     procSel = (procSel === pid) ? null : pid;
-    el("p-kill").parentNode.hidden = !procSel;
+    var kb = el("p-killbox");
+    if (procSel) {
+      var row = procRows.filter(function (r) { return r.pid === procSel; })[0];
+      var pe = row && procEls[row.pid];
+      if (pe) pe.detail.appendChild(kb); else procSel = null;
+    }
+    kb.hidden = !procSel;
     procTouch = Date.now();
     el("p-kill").disabled = blocked() || !procSel;
     var all = this.querySelectorAll(".pitem");
@@ -1498,7 +1503,7 @@
       el("p-count").textContent = (cnt || procRows.length) + " 个进程 · 按内存占用从高到低排列";
       syncMore();
       if (procSel && !procRows.some(function (r) { return r.pid === procSel; })) {
-        procSel = null; el("p-kill").parentNode.hidden = true;
+        procSel = null; el("p-killbox").hidden = true;
         el("p-kill").disabled = true;
       }
       renderProcs();
@@ -1539,8 +1544,8 @@
       else if (em) toast("失败：" + em[1]);
       else toast("未能确认操作结果");
     } finally {
-      procSel = null; el("p-kill").parentNode.hidden = true;
-      btn.textContent = "结束所选进程";
+      procSel = null; el("p-killbox").hidden = true;
+      btn.textContent = "结束进程";
       btn.disabled = true;
       procTouch = 0;
       await loadProcs(true);
