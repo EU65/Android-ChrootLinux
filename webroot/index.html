@@ -856,14 +856,6 @@
     return s;
   }
 
-  async function confirmMutation(message, okText) {
-    var before = status;
-    if (!(await confirmBox(message, okText))) return false;
-    var s = await refresh(true);
-    if (sameInstance(before, s)) return true;
-    toast("无法确认实例状态，请重新操作");
-    return false;
-  }
   function sameInstance(before, s, allowLegacy) {
     return allowed(s, allowLegacy) && before.STATE === s.STATE && before.NS === s.NS && before.PID === s.PID;
   }
@@ -913,7 +905,7 @@
   el("btn-copy").onclick = function () { readLogin(true); };
   el("btn-keep").onclick = async function () {
     var on = this.dataset.enabled !== "1";
-    if (on && !(await confirmMutation("运行时持有独立唤醒锁，可能增加待机耗电。确认开启？"))) return;
+
     this.disabled = true;
     try {
       var raw = await sh(scriptCall("webui-local.sh", on ? "on" : "off"));
@@ -929,7 +921,7 @@
   el("btn-local").onclick = async function () {
     if (blocked()) return;
     var enable = status.LOCAL !== "1";
-    if (enable && !(await confirmBox("仅本机模式只接受 127.0.0.1 连接；局域网会话会在 SSH 重启后断开。确认开启？"))) return;
+
     return exclusive("", function () { return setSwitch(enable ? "local-on" : "local-off", enable ? "已启用仅本机，重启 SSH 后生效" : "已关闭仅本机限制，重启 SSH 后生效"); });
   };
   el("btn-auto").onclick = async function () {
@@ -997,7 +989,7 @@
     if (a.length > 64) return toast("密码最多 64 位");
     if (!/^[A-Za-z0-9._@#%+*=!\-]+$/.test(a)) return toast("含有不允许的字符");
     if (a !== b) return toast("两次输入不一致");
-    if (!(await confirmMutation("确定把 SSH 密码改成新密码？改完立即生效"))) return;
+    if (!(await confirmBox("确认把 SSH 密码改成新密码？改完立即生效。", "确认修改"))) return;
 
     var btn = el("btn-pw-ok");
     btn.disabled = true; btn.textContent = "修改中…";
@@ -1065,7 +1057,7 @@
       var rb = document.createElement("button");
       rb.className = "btn mini"; rb.textContent = "回滚";
       rb.onclick = function () {
-        return exclusive("回滚会先停止 chroot、备份当前系统，再用所选备份替换 rootfs。继续？", async function () {
+        return exclusive("回滚会用该备份替换当前 rootfs（会先自动备份当前系统）。", async function () {
           toast("正在回滚…");
           await backupAction("rollback:" + it.name, "回滚");
         });
@@ -1073,7 +1065,7 @@
       var db = document.createElement("button");
       db.className = "btn mini danger"; db.textContent = "删除";
       db.onclick = function () {
-        return exclusive("删除这个 RootFS 备份？此操作不可恢复。", function () {
+        return exclusive("删除这个备份不可恢复。", function () {
           return backupAction("delete:" + it.name, "删除");
         }, "删除");
       };
@@ -1101,7 +1093,7 @@
     });
   };
   el("bcreate").onclick = function () {
-    return exclusive("立即备份会先停止 chroot 并卸载挂载，然后打包当前 RootFS。继续？", createBackup, "开始备份");
+    return exclusive("", createBackup, "开始备份");
   };
   async function createBackup() {
     var btn = el("bcreate");
@@ -1325,7 +1317,7 @@
   var procEls = {};              /* pid -> 复用的 DOM 节点 */
   var procBusy = false;          /* 防止并发刷新 */
   var procTouch = 0;             /* 上次用户点击时间 */
-  var PROC_PAGE = 60, procLimit = PROC_PAGE;
+  var PROC_PAGE = 60, procLimit = PROC_PAGE, procScopeWarned = false;
 
   function procShown() { return Math.min(procRows.length, procLimit); }
   function syncMore() {
@@ -1514,10 +1506,10 @@
 
   async function killProc(pid) {
     if (!pid || procBusy || blocked()) return;
-    var row = procRows.filter(function (r) { return r.pid === pid; })[0] || {};
-    var warn = "确定结束该进程？\nPID " + pid + "\n" + (row.name || "") +
-      (procScope === "all" ? "\n\n此列表包含系统进程，结束后可能影响手机运行" : "");
-    if (!(await confirmMutation(warn, "结束进程"))) return;
+    if (procScope === "all" && !procScopeWarned) {
+      procScopeWarned = true;
+      toast("正在结束宿主进程，请谨慎操作");
+    }
     var action = (procScope === "all" ? "killall:" : "kill:") + pid;
     try {
       var raw = await sh(scriptCall("webui-procs.sh", action));
@@ -1610,14 +1602,14 @@
   el("btn-toggle").onclick = function () {
     if (blocked(true)) return;
     var stop = healthy(status);
-    return exclusive(stop ? "停止 Ubuntu 将结束其中的所有进程并断开 SSH 连接。继续吗？" : "", async function (s) {
+    return exclusive("", async function (s) {
       if (!stop) return doStart(false);
       if (await doStop()) toast("已停止并清理挂载");
     }, undefined, stop);
   };
 
   el("btn-restart").onclick = function () {
-    return exclusive("重启会先停止再启动，SSH 会断开，继续？", async function () {
+    return exclusive("", async function () {
       if (await doStop()) await doStart(true);
     });
   };
@@ -1919,7 +1911,7 @@
 
   el("btn-delete").onclick = async function () {
     if (!ctxFile) return;
-    if (!(await confirmMutation("确定删除？\n" + ctxFile.path + "\n删除不可恢复", "删除"))) return;
+    if (!(await confirmBox("删除后不可恢复：\n" + ctxFile.path, "删除"))) return;
     if (!(await checked("rm -rf " + q(ctxFile.path)))) return toast("删除失败");
     toast("已删除");
     closeSheet();
