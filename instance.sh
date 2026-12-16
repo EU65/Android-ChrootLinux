@@ -12,7 +12,12 @@ cl_keeper() {
     case "$pid" in ''|0*|1|*[!0-9]*) return 1;; esac
     [ -z "$extra" ] && [ -n "$tag" ] && [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] &&
     [ "$root" = "$CL_ROOT" ] && [ "$ticks" = "$(cl_ticks "$pid")" ] &&
-    [ "$ns" = "$(cl_ns "$pid")" ] && [ "$(cl_id /proc/$pid/exe)" = "$(cl_id "$busybox")" ] &&
+    [ "$ns" = "$(cl_ns "$pid")" ] && {
+        # KernelSU 可能原子替换同版本 BusyBox；仍要求原路径和二进制内容一致。
+        [ "$(cl_id /proc/$pid/exe)" = "$(cl_id "$busybox")" ] ||
+        { [ "$(readlink /proc/$pid/exe)" = "$busybox (deleted)" ] &&
+          "$busybox" cmp -s "/proc/$pid/exe" "$busybox"; }
+    } &&
     [ "$(tr '\000' ' ' < /proc/$pid/cmdline)" = "$busybox sleep 2147483647 " ] || return 1
     CL_K=$pid CL_KNS=$ns CL_TAG=$tag
 }
