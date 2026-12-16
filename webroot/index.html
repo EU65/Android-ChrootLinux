@@ -23,7 +23,7 @@
     padding:calc(14px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) 118px calc(18px + env(safe-area-inset-left));
   }
   /* 背景光斑：给毛玻璃提供可模糊的内容 */
-  .glow{position:fixed;border-radius:50%;filter:blur(72px);pointer-events:none;z-index:0}
+  .glow{position:fixed;border-radius:50%;filter:none;mask-image:radial-gradient(closest-side,#000,transparent);-webkit-mask-image:radial-gradient(closest-side,#000,transparent);pointer-events:none;z-index:0}
   .g1{width:340px;height:340px;background:#3b6cff;opacity:.5;top:-130px;left:-90px}
   .g2{width:300px;height:300px;background:#00d4a0;opacity:.42;bottom:-110px;right:-80px}
   .g3{width:260px;height:260px;background:#a855f7;opacity:.3;top:38%;right:-130px}
@@ -31,8 +31,7 @@
 
   .glass{
     background:var(--glass);
-    -webkit-backdrop-filter:blur(26px) saturate(175%);
-    backdrop-filter:blur(26px) saturate(175%);
+    background:rgba(30,40,58,.86);
     border:1px solid var(--stroke);
     border-radius:var(--r-xl);
     box-shadow:0 10px 36px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.10);
@@ -52,7 +51,7 @@
     padding:8px;
     background:linear-gradient(180deg,rgba(255,255,255,.17),rgba(255,255,255,.055) 58%,rgba(255,255,255,.03));
     border:1px solid rgba(255,255,255,.22);border-radius:32px;
-    -webkit-backdrop-filter:blur(34px) saturate(200%);backdrop-filter:blur(34px) saturate(200%);
+    -webkit-backdrop-filter:blur(12px) saturate(200%);backdrop-filter:blur(12px) saturate(200%);
     box-shadow:0 18px 44px rgba(0,0,0,.52), 0 2px 8px rgba(0,0,0,.28),
       inset 0 1px 0 rgba(255,255,255,.28), inset 0 -1px 0 rgba(255,255,255,.06);
     transition:transform .32s cubic-bezier(.34,.9,.28,1),opacity .28s ease}
@@ -258,8 +257,8 @@
     -webkit-backdrop-filter:blur(5px);backdrop-filter:blur(5px)}
   .sheet .panel{position:absolute;left:9px;right:9px;bottom:9px;
     display:flex;flex-direction:column;
-    background:rgba(22,28,38,.93);-webkit-backdrop-filter:blur(34px) saturate(160%);
-    backdrop-filter:blur(34px) saturate(160%);
+    background:rgba(22,28,38,.93);-webkit-backdrop-filter:blur(12px) saturate(160%);
+    backdrop-filter:blur(12px) saturate(160%);
     border:1px solid var(--stroke);border-radius:var(--r-xl);padding:16px;
     max-height:90vh;overflow:hidden;box-shadow:0 -12px 48px rgba(0,0,0,.5)}
   /* 文件弹层用固定高，让编辑框把剩余空间全占满 */
@@ -698,8 +697,13 @@
     var U = "/data/adb/modules_update/ChrootLinux";
     var extra = arg ? (" " + q(arg)) : "";
     /* 参数必须写在每个分支自己的命令后面；放到 fi 后面会变成 shell 语法错误 */
-    return "if [ -f " + M + "/" + name + " ]; then WEBUI_B64=1 sh " + M + "/" + name + extra + " 2>/dev/null"
-         + "; else WEBUI_B64=1 sh " + U + "/" + name + extra + " 2>/dev/null; fi";
+    var readOnly = /^(webui-(status|dash|log)\.sh)$/.test(name) || (name === "webui-procs.sh" && (!arg || arg === "all"));
+    var runner = "sh";
+    if (readOnly) runner = '"$bb" ash';
+    var env = readOnly ? 'bb=/data/adb/ksu/bin/busybox; ' : '';
+    var file = 'f=' + M + '/' + name + '; [ -f "$f" ] || f=' + U + '/' + name + '; ';
+    var fallback = 'WEBUI_B64=1 sh "$f"' + extra + ' 2>/dev/null';
+    return file + (readOnly ? env + 'if [ -x "$bb" ]; then WEBUI_B64=1 ASH_STANDALONE=1 ' + runner + ' "$f"' + extra + ' 2>/dev/null; else ' + fallback + '; fi' : fallback);
   }
 
   async function refreshDesc(manual) {
@@ -748,15 +752,16 @@
   async function refresh(force) {
     if (force !== true && (busy || statusTask)) return;
     if (statusTask) await statusTask;
-    statusTask = readStatus();
+    statusTask = readStatus(force === true || !status || status.STATE !== "RUNNING" || Date.now() - lastStrict > 30000);
     try { return await statusTask; }
     finally { statusTask = null; }
   }
 
-  async function readStatus() {
+  var lastStrict = 0;
+  async function readStatus(strict) {
     var timer, out;
     try {
-      out = await Promise.race([sh(scriptCall("webui-status.sh")), new Promise(function (resolve) {
+      out = await Promise.race([sh(scriptCall("webui-status.sh", strict ? "strict" : "fast")), new Promise(function (resolve) {
         timer = setTimeout(function () { resolve(""); }, 5000);
       })]);
     } finally { clearTimeout(timer); }
@@ -778,6 +783,7 @@
       el("hint").textContent = "状态读取失败，等待重试";
       return null;
     }
+    if (strict) lastStrict = Date.now();
     status = s;
     syncControls();
     var running = healthy(s);
@@ -1205,7 +1211,7 @@
   }
 
   async function dashTick() {
-    if (el("page-dash").hidden) return;
+    if (document.hidden || busy || el("page-dash").hidden) return;
     var raw = await sh(scriptCall("webui-dash.sh"));
     if (raw === null) return;
     var d = kv(decodeOut(raw, "CPUTOT="));
@@ -1315,7 +1321,7 @@
   function procStartTimer() {
     procStopTimer();
     procTimer = setInterval(function () {
-      if (!el("page-procs").hidden) loadProcs(false);
+      if (!document.hidden && !busy && !el("page-procs").hidden) loadProcs(false);
     }, 5000);
   }
   function procStopTimer() {
@@ -1560,6 +1566,7 @@
 
   var logTimer = null, logLast = null;
   async function logTick() {
+    if (document.hidden || busy) return;
     var pre = el("log");
     if (el("page-status").hidden) { el("log-state").textContent = "已暂停（不在状态页）"; return; }
     var raw = await sh(scriptCall("webui-log.sh"));
@@ -1609,6 +1616,7 @@
       } else {
         el("hint").textContent = "状态每 5 秒自动刷新";
         dashStop();
+        refresh();
         logStart();
       }
     };
@@ -1960,7 +1968,8 @@
   syncControls();
   refresh();
   logStart();
-  setInterval(refresh, 5000);
+  setInterval(function () { if (!document.hidden && !el("page-status").hidden) refresh(); }, 5000);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) refresh(); });
 
   /* 默认打开的就是仪表盘页：直接起采样，否则要等用户点一次 tab 才会有数据 */
   if (!el("page-dash").hidden) dashStart();

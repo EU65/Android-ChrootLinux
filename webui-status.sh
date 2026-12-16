@@ -27,10 +27,12 @@ for d in wlan0 eth0 wlan1; do
 done
 
 # 锁在采样期间释放时，本次仍按忙处理。
+scope=strict
+[ "${1:-}" != fast ] || scope=fast
 BUSY=0
 cl_busy >/dev/null && BUSY=1
 if [ -x "$busybox" ] && [ -r "$MODULE_DIR/instance.sh" ] &&
-    . "$MODULE_DIR/instance.sh" && cl_discover strict >/dev/null; then
+    . "$MODULE_DIR/instance.sh" && cl_discover "$scope" >/dev/null; then
     case "$CL_STATE" in
         RUNNING|LEGACY|STOPPED|UNKNOWN|MULTIPLE|RESIDUAL|ORPHANED|SSH_DOWN) ;;
         *) CL_STATE=UNKNOWN ;;
@@ -40,7 +42,7 @@ else
 fi
 case "$CL_COUNT" in ''|*[!0-9]*) CL_COUNT=unknown ;; esac
 R=0
-chroot_sshd_pid "$P" >/dev/null 2>&1 && R=1
+case "$CL_STATE" in RUNNING|LEGACY) R=1;; MULTIPLE|UNKNOWN|ORPHANED|RESIDUAL) chroot_sshd_pid "$P" >/dev/null 2>&1 && R=1;; esac
 KEEP=0
 [ ! -f "$M/keepawake" ] || KEEP=1
 LOCAL=0
