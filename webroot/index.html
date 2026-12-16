@@ -295,7 +295,12 @@
   /* 实色底 + 隔离布局：滚动时不再反复重算毛玻璃，进程多时也不拖慢 WebView。 */
   #page-procs .card{background:#121821;backdrop-filter:none;-webkit-backdrop-filter:none;
     box-shadow:0 2px 10px rgba(0,0,0,.3);overflow:hidden}
+  /* 列表自己滚动，不依赖整页是否刚好超出屏幕；条目少时点详情也不会改变可滚动性。 */
+  #page-procs .plist{max-height:max(220px,calc(100vh - 290px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+    max-height:max(220px,calc(100dvh - 290px - env(safe-area-inset-top) - env(safe-area-inset-bottom)));
+    overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;-webkit-overflow-scrolling:touch}
   .pitem{padding:13px 5px;gap:6px 10px;align-items:center}
+  #page-procs .plist .empty{padding:30px 10px;text-align:center;color:var(--dim);font-size:13px}
   .pmore{display:none;width:100%;margin:10px 0 0;padding:12px;font-size:13px;
     background:rgba(255,255,255,.06);color:#cfdcf0;border:1px solid var(--stroke);border-radius:14px}
   .pmore.on{display:block}
@@ -453,7 +458,7 @@
     </section>
     <p class="pbar-warn" id="p-count">—</p>
     <section class="glass card" style="padding:0 14px">
-      <div class="plist" id="plist" style="max-height:none"><div class="empty">加载中…</div></div>
+      <div class="plist" id="plist"><div class="empty">加载中…</div></div>
     </section>
     <button class="pmore" id="p-more">显示更多</button>
     <p class="hint" id="p-note">点选进程可查看详情。</p>
