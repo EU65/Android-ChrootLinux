@@ -289,6 +289,24 @@
     z-index:99;pointer-events:none;-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
   .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
   [hidden]{display:none !important}
+  #page-procs .pathbar{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;padding:6px;border-radius:19px}
+  #page-procs .pathbar button{min-height:38px;padding:6px 10px;font-size:13px;white-space:nowrap}
+  #page-procs .card{border-radius:18px;margin-bottom:8px}
+  .pitem{padding:13px 5px;gap:6px 10px;align-items:center}
+  .pname{font-size:15px;font-weight:600}
+  .prss{font:600 13px system-ui;font-variant-numeric:tabular-nums}
+  .pmeta{grid-row:2;align-items:center;gap:3px 10px;font:12px/1.55 system-ui;color:#b2bfd2;font-variant-numeric:tabular-nums}
+  .pmeta span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pstate{align-self:center;white-space:nowrap;line-height:16px;font-size:11px;padding:2px 8px}
+  .pdetail{white-space:pre-line;grid-column:1/-1;display:none;font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:#b6c6df}
+  .pitem.sel .pdetail{display:block}
+  .pkill{bottom:calc(86px + env(safe-area-inset-bottom));padding:6px 0;z-index:2}
+  #p-note{margin:6px 2px 10px;font-size:12px;line-height:1.55;color:#a8b8cc}
+  #page-status .row:not(.pwwrap)>span:first-child{flex:0 0 7em}
+  #page-status .row:not(.pwwrap)>b{min-width:0;overflow-wrap:anywhere;word-break:normal}
+  #page-status .row>.btn{flex:none;white-space:nowrap}
+  #mnt{white-space:pre-line;font-size:12px}
+  @media(max-width:365px){#page-status .row{gap:6px}#page-status .row.pwwrap{grid-template-columns:44px minmax(0,1fr) auto}.pmeta{font-size:11px}}
 </style>
 </head>
 <body>
@@ -424,18 +442,19 @@
   <!-- ============ 进程页 ============ -->
   <div id="page-procs" hidden>
     <section class="glass pathbar">
-      <button class="btn mini" id="p-scope-chroot">chroot 内</button>
+      <button class="btn mini" id="p-scope-chroot">Ubuntu 进程</button>
       <button class="btn mini" id="p-scope-all">全部进程</button>
-      <button class="btn mini" id="p-refresh" style="margin-left:auto">⟳</button>
+      <button class="btn mini" id="p-refresh" aria-label="刷新进程列表">刷新</button>
     </section>
     <p class="pbar-warn" id="p-count">—</p>
     <section class="glass card" style="padding:0 14px">
       <div class="plist" id="plist" style="max-height:none"><div class="empty">加载中…</div></div>
     </section>
-    <div class="pkill">
+    <p id="p-note">点选进程可查看详情。</p>
+    <div class="pkill" hidden>
       <button class="btn danger" id="p-kill" disabled style="flex:1">结束所选进程</button>
     </div>
-    <p class="hint">先 TERM 再 KILL；chroot 内模式只能结束 root 指向 chroot 的进程，避免误杀系统进程</p>
+
   </div>
 
   <!-- ============ 文件页 ============ -->
@@ -457,7 +476,7 @@
       <button class="btn" id="f-upload">上传文件</button>
       <button class="btn" id="f-root">chroot 根</button>
     </section>
-    <p class="hint">当前操作对象是宿主机路径（不是 chroot 内视角），root 权限，删除不可恢复</p>
+    <p class="hint">这里显示的是 Android 文件。删除后无法恢复。</p>
   </div>
 
   <p class="hint" id="hint">状态每 5 秒自动刷新</p>
@@ -808,16 +827,16 @@
     el("port-v").textContent = port;
     el("port-v").dataset.port = port;
     el("port-v-alt").textContent = port;
-    el("local-state").textContent = s.LOCAL === "1" ? "已启用" : "关闭";
+    el("local-state").textContent = s.LOCAL === "1" ? "开启" : "关闭";
     el("btn-local").textContent = s.LOCAL === "1" ? "关闭" : "开启";
-    el("auto-state").textContent = s.AUTO === "1" ? "已开启" : "关闭";
+    el("auto-state").textContent = s.AUTO === "1" ? "开启" : "关闭";
     el("btn-auto").textContent = s.AUTO === "1" ? "关闭" : "开启";
-    el("keep-state").textContent = s.KEEP === "1" ? "已开启" : "关闭";
+    el("keep-state").textContent = s.KEEP === "1" ? "开启" : "关闭";
     el("btn-keep").textContent = s.KEEP === "1" ? "关闭" : "开启";
     el("btn-keep").dataset.enabled = s.KEEP;
     el("user").textContent = s.USER || "root";
     el("user").dataset.user = s.USER || "root";
-    el("mnt").textContent = (s.MNT === "unknown" ? "未知" : s.MNT + " 个挂载点") + (s.NS ? " · NS " + s.NS : "");
+    el("mnt").textContent = (s.MNT === "unknown" ? "未知" : s.MNT + " 个挂载点") + (s.NS ? "\nNS " + s.NS : "");
     el("osver").textContent = s.OS || "—";
     el("btn-mounts").hidden = !(Number(s.MNT) > 0) || s.STATE === "UNKNOWN";
 
@@ -1306,9 +1325,10 @@
   function setScope(s) {
     if (procScope === s && procRows.length) return;
     procScope = s;
+    el("p-note").textContent = s === "all" ? "包含 Android 系统进程，结束后可能影响手机运行。" : "点选进程可查看详情。";
     el("p-scope-chroot").classList.toggle("primary", s === "chroot");
     el("p-scope-all").classList.toggle("primary", s === "all");
-    procSel = null;
+    procSel = null; el("p-kill").parentNode.hidden = true;
     procEls = {};
     procRows = [];
     el("plist").innerHTML = '<div class="empty">加载中…</div>';
@@ -1329,7 +1349,7 @@
   }
 
   function stateLabel(st) {
-    var m = { R: "运行", S: "睡眠", D: "阻塞", Z: "僵尸", T: "停止", t: "跟踪停", X: "结束", I: "空闲" };
+    var m = { R: "运行中", S: "休眠", D: "阻塞", Z: "僵尸", T: "停止", t: "调试暂停", X: "结束", I: "空闲" };
     return m[st] || st || "?";
   }
 
@@ -1344,18 +1364,25 @@
     var s = document.createElement("div"); s.className = "prss";
     var m = document.createElement("div"); m.className = "pmeta";
     var t = document.createElement("div"); t.className = "pstate";
-    d.appendChild(n); d.appendChild(s); d.appendChild(m); d.appendChild(t);
-    e = { root: d, name: n, rss: s, meta: m, state: t, key: "" };
+    var detail = document.createElement("div"); detail.className = "pdetail";
+    d.appendChild(n); d.appendChild(s); d.appendChild(m); d.appendChild(t); d.appendChild(detail);
+    e = { root: d, detail: detail, name: n, rss: s, meta: m, state: t, key: "" };
     procEls[r.pid] = e;
     return e;
   }
 
+  function elapsed(sec) {
+    var n = Math.max(0, Math.floor(Number(sec) || 0));
+    if (n < 60) return n + " 秒";
+    if (n < 3600) return Math.floor(n/60) + " 分 " + n%60 + " 秒";
+    return Math.floor(n/3600) + " 小时 " + Math.floor(n%3600/60) + " 分";
+  }
   function procSetMeta(e, r) {
     var key = r.ppid + "|" + r.user + "|" + r.cpu + "|" + r.run;
     if (e.key === key) return;
     e.key = key;
     e.meta.innerHTML = "";
-    ["PID " + r.pid, "PPID " + r.ppid, r.user, "CPU " + r.cpu + "s", "存活 " + r.run + "s"].forEach(function (t) {
+    ["PID " + r.pid, r.user, "已运行 " + elapsed(r.run)].forEach(function (t) {
       var sp = document.createElement("span");
       sp.textContent = t;
       e.meta.appendChild(sp);
@@ -1366,7 +1393,7 @@
     var box = el("plist");
     var i;
     if (!procRows.length) {
-      box.innerHTML = '<div class="empty">' + (procScope === "chroot" ? "chroot 内没有进程（未运行？）" : "没有进程") + "</div>";
+      box.innerHTML = '<div class="empty">' + (procScope === "chroot" ? "未发现 Ubuntu 进程" : "没有进程") + "</div>";
       procEls = {};
       return;
     }
@@ -1375,7 +1402,9 @@
       var r = procRows[i];
       var e = procEl(r);
       aliveMap[r.pid] = 1;
-      if (e.name.textContent !== r.name) e.name.textContent = r.name;
+      var title = r.name.split(/\s+/)[0].split("/").pop().replace(/:$/, "") || r.name;
+      if (e.name.textContent !== title) e.name.textContent = title;
+      e.detail.textContent = "父进程 PID " + r.ppid + " · CPU 用时 " + elapsed(r.cpu) + "\n" + r.name;
       var rssTxt = fmtSize(r.rss * 1024);
       if (e.rss.textContent !== rssTxt) e.rss.textContent = rssTxt;
       procSetMeta(e, r);
@@ -1385,7 +1414,7 @@
       if (e.state.className !== cls) e.state.className = cls;
       var sel = (procSel === r.pid);
       if (e.root.classList.contains("sel") !== sel) e.root.classList.toggle("sel", sel);
-      box.appendChild(e.root);   /* 已存在则移动，不重建 */
+      if (box.children[i] !== e.root) box.insertBefore(e.root, box.children[i] || null);
     }
     for (var pid in procEls) {
       if (!aliveMap[pid]) {
@@ -1405,6 +1434,7 @@
     if (!t || !t.classList || !t.classList.contains("pitem")) return;
     var pid = t.dataset.pid;
     procSel = (procSel === pid) ? null : pid;
+    el("p-kill").parentNode.hidden = !procSel;
     procTouch = Date.now();
     el("p-kill").disabled = blocked() || !procSel;
     var all = this.querySelectorAll(".pitem");
@@ -1415,11 +1445,13 @@
 
   async function loadProcs(manual) {
     if (procBusy) return;
+    var requestedScope = procScope;
     if (!manual && Date.now() - procTouch < 3000) return;   /* 用户刚点过，别抢 */
     procBusy = true;
     var box = el("plist");
     try {
       var raw = await sh(scriptCall("webui-procs.sh", procScope === "all" ? "all" : ""));
+      if (requestedScope !== procScope) return;
       if (raw === null) { box.innerHTML = '<div class="empty">无 KSU 接口</div>'; return; }
       var out = b64utf8(raw);
       if (!out) out = String(raw || "").replace(/\r/g, "");
@@ -1437,14 +1469,15 @@
         });
       });
       procRows = rows;
-      el("p-count").textContent = (procScope === "chroot" ? "chroot 内" : "全部宿主") + " 共 " + (cnt || procRows.length) + " 个进程 · 按内存排序";
+      el("p-count").textContent = (cnt || procRows.length) + " 个进程 · 按内存占用从高到低排列";
       if (procSel && !procRows.some(function (r) { return r.pid === procSel; })) {
-        procSel = null;
+        procSel = null; el("p-kill").parentNode.hidden = true;
         el("p-kill").disabled = true;
       }
       renderProcs();
     } finally {
       procBusy = false;
+      if (requestedScope !== procScope) loadProcs(true);
     }
   }
   el("p-refresh").onclick = function () { loadProcs(true); };
@@ -1453,7 +1486,7 @@
     if (!procSel || procBusy) return;
     var row = procRows.filter(function (r) { return r.pid === procSel; })[0] || {};
     var warn = "确定结束该进程？\nPID " + procSel + "\n" + (row.name || "") +
-      (procScope === "all" ? "\n\n注意：这是宿主进程，结束可能导致应用异常" : "");
+      (procScope === "all" ? "\n\n注意：此列表包含系统进程，结束后可能影响手机运行" : "");
     if (!(await confirmMutation(warn, "结束进程"))) return;
     var btn = el("p-kill");
     var action = (procScope === "all" ? "killall:" : "kill:") + procSel;
@@ -1468,7 +1501,7 @@
       else if (em) toast("失败：" + em[1]);
       else toast("未能确认操作结果");
     } finally {
-      procSel = null;
+      procSel = null; el("p-kill").parentNode.hidden = true;
       btn.textContent = "结束所选进程";
       btn.disabled = true;
       procTouch = 0;
@@ -1552,7 +1585,7 @@
   el("btn-toggle").onclick = function () {
     if (blocked(true)) return;
     var stop = healthy(status);
-    return exclusive(stop ? "停止并清理挂载会终止 chroot 内所有进程（含 SSH 会话），继续？" : "", async function (s) {
+    return exclusive(stop ? "停止 Ubuntu 将结束其中的所有进程并断开 SSH 连接。继续吗？" : "", async function (s) {
       if (!stop) return doStart(false);
       if (await doStop()) toast("已停止并清理挂载");
     }, undefined, stop);
@@ -1595,6 +1628,7 @@
       t.classList.add("active");
       var k = t.dataset.tab;
       el("page-dash").hidden = k !== "dash";
+      el("hint").hidden = k !== "status";
       el("page-status").hidden = k !== "status";
       el("page-files").hidden = k !== "files";
       el("page-procs").hidden = k !== "procs";
@@ -1609,7 +1643,7 @@
         dashStop();
         loadDir(CUR);
       } else if (k === "procs") {
-        el("hint").textContent = "先 TERM 再 KILL，仅 kill chroot 内进程时最安全";
+
         dashStop();
         setScope(procScope);
         procStartTimer();
@@ -1965,6 +1999,7 @@
     guardMutation(id, "onclick");
   });
   guardMutation("file-picker", "onchange");
+  el("hint").hidden = el("page-status").hidden;
   syncControls();
   refresh();
   logStart();
