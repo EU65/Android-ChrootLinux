@@ -15,14 +15,14 @@ chroot_sshd_pid() { return 1; }
 END
 . "$MODULE_DIR/functions.sh"; . "$MODULE_DIR/instance.sh"
 trap 'cat "$LINUX_DIR/.runtime/keeper.log" 2>/dev/null; echo temp=$LINUX_DIR' EXIT
-cl_discover strict; echo before=$CL_STATE; [ "$CL_STATE" = STOPPED ]
+cl_discover; echo before=$CL_STATE; [ "$CL_STATE" = STOPPED ]
 cl_launch || exit 1
-cl_discover strict; echo after=$CL_STATE pid=$CL_PID ns=$CL_NS count=$CL_COUNT
+cl_discover; echo after=$CL_STATE pid=$CL_PID ns=$CL_NS count=$CL_COUNT
 [ "$CL_STATE" = SSH_DOWN ]
 [ ! -e "$mnt/dev/null" ]
 [ "$(cl_enter check)" = "$CL_COUNT" ]
 [ "$CL_COUNT" -gt 10 ]
-cl_managed_stop "$mnt"; cl_discover strict; echo stopped=$CL_STATE
+cl_managed_stop "$mnt"; cl_discover; echo stopped=$CL_STATE
 [ "$CL_STATE" = STOPPED ]
 trap - EXIT
 case "$LINUX_DIR" in /data/local/tmp/cl-test.??????) rm -rf "$LINUX_DIR";; esac

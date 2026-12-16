@@ -269,11 +269,11 @@ inst_stop() {
     awk -v p="$mnt" 'index($5,p)==1 && index($5,p "/")!=1 {bad=1}
         END {exit (!NR || bad)}' /proc/self/mountinfo || return 1
     if inst_exists "$LINUX_DIR/.no_auto_stop"; then
-        . "$MODULE_DIR/instance.sh" && cl_discover strict && [ "$CL_STATE" = STOPPED ] || return 1
+        [ "$_left" = 0 ] || return 1
     else
         cl_stop_instance "$mnt" || return 1
     fi
-    cl_tree_clear "$mnt" && cl_root_valid "$mnt"
+    cl_offline_guard "$mnt" && cl_root_valid "$mnt"
 }
 
 # 检查本次确实新增了一个可读、CRC 正常且含完整基础结构的备份。

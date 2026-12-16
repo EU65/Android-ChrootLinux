@@ -77,7 +77,7 @@ un_root=''
 for un_candidate in "$LINUX_DIR/ubuntu" "$LINUX_DIR/chroot-linux-ubuntu"; do
     [ ! -L "$un_candidate" ] || un_abort "rootfs 路径异常：$un_candidate"
     [ -e "$un_candidate" ] || continue
-    [ -d "$un_candidate" ] && [ -z "$un_root" ] || un_abort 'rootfs 不是目录或有多个实例'
+    [ -d "$un_candidate" ] && [ -z "$un_root" ] || un_abort 'rootfs 不是目录或新旧目录同时存在'
     un_root=$un_candidate
 done
 [ -n "$un_root" ] || exit 0
@@ -86,7 +86,7 @@ if [ "$un_keep" = 1 ]; then
     un_log "[*] 按要求保留 $un_root"
     exit 0
 fi
-cl_tree_clear "$un_root" && cl_root_valid "$un_root" || un_abort 'rootfs 结构或挂载状态异常'
+cl_offline_guard "$un_root" && cl_root_valid "$un_root" || un_abort 'rootfs 结构或挂载状态异常'
 set +f
 un_persist_safe "$un_root" || un_abort '无法确认底层持久数据均已迁移'
 cl_tree_clear "$un_root" && cl_remove_tree "$un_root" || un_abort "未能安全删除 $un_root"

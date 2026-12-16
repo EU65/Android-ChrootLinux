@@ -22,7 +22,7 @@ cl_keeper() {
     CL_K=$pid CL_KNS=$ns CL_TAG=$tag
 }
 # 在每个可见的宿主视图检查一次绝对路径；另以 root 设备号/inode 捕获纯 chroot 视图。
-cl_scan() (
+cl_root_users() (
     "$busybox" stat -Lc '%n %d:%i' /proc/[0-9]*/root /proc/[0-9]*/ns/mnt 2>/dev/null |
     "$busybox" awk -v host="$(cl_id /)" -v guest="$CL_ROOT" -v base="$mnt" '
     {split($1,p,"/"); pid=p[3]}
@@ -71,7 +71,7 @@ cl_enter() (
     ' sh "$busybox" "$MODULE_DIR" "$mnt" "$CL_NS" "$CL_ROOT" "${PORT:-}" "$@"
 )
 cl_discover() {
-    local ssh sns rows n p count conflict=0
+    local ssh sns count
     CL_STATE=UNKNOWN CL_COUNT=unknown CL_NS= CL_PID= CL_K= CL_KNS= CL_TAG=
     CL_RT=$LINUX_DIR/.runtime
     CL_ROOT=$(cl_id "$mnt") || return 1
@@ -84,25 +84,11 @@ cl_discover() {
     sns=
     if [ -n "$ssh" ]; then sns=$(cl_ns "$ssh") || return 1; fi
     CL_PID=${CL_K:-$ssh} CL_NS=${CL_KNS:-$sns}
-    if [ -n "$sns" ] && [ "$sns" != "$CL_NS" ]; then conflict=1; fi
-    if [ "${1:-}" = strict ] || [ -z "$CL_PID" ]; then
-        rows=$(cl_scan) || return 1
-        while read -r n p; do
-            [ -n "$n" ] || continue
-            if [ -n "$CL_NS" ] && [ "$n" != "$CL_NS" ]; then conflict=1; fi
-            CL_NS=${CL_NS:-$n} CL_PID=${CL_PID:-$p}
-        done <<END_ROWS
-$rows
-END_ROWS
-    fi
+    # 日常管理只定位 Keeper 或旧版 SSH，不扫描其他挂载环境。
+    if [ -n "$CL_K" ] && [ "$sns" != "$CL_NS" ]; then ssh=; fi
     if [ -z "$CL_PID" ]; then
         cl_tree_clear "$mnt" || return 1
         CL_STATE=STOPPED CL_COUNT=0; return 0
-    fi
-    if [ "$conflict" = 1 ]; then
-        CL_STATE=MULTIPLE
-        if [ -n "$CL_K$ssh" ]; then CL_COUNT=$(cl_enter check) || CL_COUNT=unknown; fi
-        return 0
     fi
     count=$(cl_enter check) || { CL_STATE=RESIDUAL; return 0; }
     case "$count" in ''|0|*[!0-9]*) return 1;; esac
@@ -141,17 +127,17 @@ cl_launch() (
     echo "启动未确认，请检查 $CL_RT/keeper.log"; exit 1
 )
 cl_start_instance() {
-    cl_discover strict || return 1
+    cl_discover || return 1
     case "$CL_STATE" in
         STOPPED) cl_launch && cl_discover && [ "$CL_STATE" = RUNNING ];;
         RUNNING|SSH_DOWN) cl_enter start;;
         LEGACY) echo '复用旧实例，不改变共享挂载环境'; return 0;;
-        *) echo "实例冲突或状态不明：$CL_STATE，拒绝重复启动"; return 1;;
+        *) echo "实例状态异常：$CL_STATE，拒绝重复启动"; return 1;;
     esac
 }
 cl_managed_stop() (
     mnt=$1
-    cl_discover strict || exit 1
+    cl_discover || exit 1
     case "$CL_STATE" in
         STOPPED) exit 0;;
         LEGACY|RUNNING|SSH_DOWN|ORPHANED) ;;
@@ -169,5 +155,13 @@ cl_managed_stop() (
         done
         rm -f "$CL_RT/instance.state" || exit 1
     fi
-    cl_discover strict && [ "$CL_STATE" = STOPPED ]
+    cl_discover && [ "$CL_STATE" = STOPPED ]
+)
+
+# 仅在离线处理 rootfs 前检查占用，不参与 WebUI 状态与普通启停。
+cl_require_idle() (
+    mnt=$1
+    CL_ROOT=$(cl_id "$mnt") || exit 1
+    users=$(cl_root_users) || exit 1
+    [ -z "$users" ] && cl_tree_clear "$mnt"
 )

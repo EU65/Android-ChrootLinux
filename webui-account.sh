@@ -32,7 +32,7 @@ if [ "$SELFTEST" != 1 ]; then
     cl_lock || fail '系统正忙，稍后重试'
     trap cl_unlock EXIT
     MODULE_DIR=$M LINUX_DIR=/data/local/linux mnt=$ROOTFS
-    . "$MODULE_DIR/instance.sh" && cl_discover strict || fail '实例检查失败'
+    . "$MODULE_DIR/instance.sh" && cl_discover || fail '实例检查失败'
     case "$CL_STATE" in RUNNING|LEGACY|SSH_DOWN) :;; *) fail '实例未就绪或存在冲突';; esac
 fi
 

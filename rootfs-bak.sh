@@ -146,7 +146,7 @@ check_archive() {
 # 直接在持锁进程内调用，避免命令替换丢失清理状态。进度子进程不继承锁。
 make_backup() {
     local rb_prefix="$1" rb_label rb_ts rb_total rb_path
-    cl_tree_clear "$MNT" && cl_root_valid "$MNT" && cl_tree_clear "$BAK_DIR" || return 1
+    cl_offline_guard "$MNT" && cl_root_valid "$MNT" && cl_tree_clear "$BAK_DIR" || return 1
     rb_label=$(current_label | sed 's/[^A-Za-z0-9._-]/_/g')
     rb_ts=$(date +%Y%m%d-%H%M%S) || return 1
     rb_part=$(mktemp "$BAK_DIR/.partial.XXXXXX") || return 1
@@ -212,7 +212,6 @@ case "$ACTION" in
         if [ "$MODE" = webui ]; then
             cl_stop_instance "$MNT" >/dev/null 2>&1 || die "停止失败或挂载状态异常，备份中止"
         fi
-        (mnt=$MNT; . "$MODULE_DIR/instance.sh" && cl_discover strict && [ "$CL_STATE" = STOPPED ]) || die "仍有进程或挂载使用 rootfs"
         log "正在打包旧 rootfs"
         make_backup ubuntu || die "旧 rootfs 备份或校验失败"
         log "旧 rootfs 已打包为 bak：$rb_name"

@@ -728,7 +728,7 @@ kill_chroot_pids() {
     done
     [ -z "$left" ] || sleep 1
     for path in /proc/[0-9]*; do
-        [ "$(readlink "$path/root" 2>/dev/null)" != "$mnt" ] || return 1
+        cl_same_guest "$path" && return 1
     done
     return 0
 }
@@ -958,4 +958,9 @@ cl_host_identity() (
         echo "ChrootLinux: 已更换旧构建机 SSH 身份 ($type)，请核对新指纹。" >&2
     done
     exit 0
+)
+
+cl_offline_guard() (
+    . "$MODULE_DIR/instance.sh" || exit 1
+    cl_require_idle "$1"
 )

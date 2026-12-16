@@ -739,7 +739,7 @@
   var status = null, statusTask = null;
   var stateLabels = {
     RUNNING: "运行中", LEGACY: "旧实例运行中", STOPPED: "已停止", UNKNOWN: "状态未知",
-    MULTIPLE: "多个实例", RESIDUAL: "挂载残留", ORPHANED: "孤立实例", SSH_DOWN: "SSH 未运行"
+    RESIDUAL: "挂载残留", ORPHANED: "孤立实例", SSH_DOWN: "SSH 未运行"
   };
   function healthy(s) {
     return s && s.RUN === "1" && (s.STATE === "RUNNING" || s.STATE === "LEGACY") && Number(s.MNT) > 0;
@@ -771,16 +771,15 @@
   async function refresh(force) {
     if (force !== true && (busy || statusTask)) return;
     if (statusTask) await statusTask;
-    statusTask = readStatus(force === true || !status || status.STATE !== "RUNNING" || Date.now() - lastStrict > 30000);
+    statusTask = readStatus();
     try { return await statusTask; }
     finally { statusTask = null; }
   }
 
-  var lastStrict = 0;
-  async function readStatus(strict) {
+  async function readStatus() {
     var timer, out;
     try {
-      out = await Promise.race([sh(scriptCall("webui-status.sh", strict ? "strict" : "fast")), new Promise(function (resolve) {
+      out = await Promise.race([sh(scriptCall("webui-status.sh")), new Promise(function (resolve) {
         timer = setTimeout(function () { resolve(""); }, 5000);
       })]);
     } finally { clearTimeout(timer); }
@@ -802,7 +801,6 @@
       el("hint").textContent = "状态读取失败，等待重试";
       return null;
     }
-    if (strict) lastStrict = Date.now();
     status = s;
     syncControls();
     var running = healthy(s);
@@ -844,7 +842,6 @@
     tg.textContent = running ? "停止" : stopped(s) ? "启动" : "不可操作";
     tg.className = "btn " + (running ? "danger" : "primary");
     el("hint").textContent = s.BUSY === "1" ? "后台任务执行中，请稍候"
-      : s.STATE === "MULTIPLE" ? "多个挂载环境共用此 rootfs，显示主实例挂载；请先退出其他环境"
       : !allowed(s, true) ? "无法确认实例安全，已禁用修改操作，请检查日志"
       : s.STATE === "LEGACY" ? "旧实例仅支持停止，停止后可重新启动"
       : running ? ("ssh root@" + (lan || "127.0.0.1") + " -p " + port)
