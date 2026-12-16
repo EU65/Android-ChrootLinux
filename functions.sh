@@ -703,13 +703,16 @@ unmount_linux_chroot() {
 }
 
 # 仅停止本 rootfs 内的进程。再次发信号前复查 root，先给服务退出时间。
+cl_same_guest() {
+    [ "$1/root" -ef "$mnt" ] && [ "$1/ns/mnt" -ef /proc/self/ns/mnt ]
+}
 kill_chroot_pids() {
     local path pid left="" n next
     case "$mnt" in /data/local/linux/ubuntu|/data/local/linux/chroot-linux-ubuntu) ;; *) return 1 ;; esac
     for path in /proc/[0-9]*; do
         pid=${path##*/}
         [ "$pid" != 1 ] && [ "$pid" != "$$" ] || continue
-        [ "$(readlink "$path/root" 2>/dev/null)" = "$mnt" ] || continue
+        cl_same_guest "$path" || continue
         kill -TERM "$pid" 2>/dev/null && left="$left $pid"
     done
     for n in 1 2 3 4 5; do
@@ -721,7 +724,7 @@ kill_chroot_pids() {
         left="$next"
     done
     for pid in $left; do
-        [ "$(readlink "/proc/$pid/root" 2>/dev/null)" = "$mnt" ] && kill -KILL "$pid" 2>/dev/null
+        cl_same_guest "/proc/$pid" && kill -KILL "$pid" 2>/dev/null
     done
     [ -z "$left" ] || sleep 1
     for path in /proc/[0-9]*; do
@@ -887,6 +890,10 @@ start_chroot_services() {
 # 只操作挂载表中本实例的子挂载。根本身是挂载点时不可卸掉它后操作下层目录。
 # 不用固定路径 umount（可能跟随链接），不匹配 ubuntu-*，不使用 lazy 卸载。
 cl_stop_instance() (
+    . "$MODULE_DIR/instance.sh" || exit 1
+    cl_managed_stop "$1"
+)
+cl_stop_here() (
     mnt=$1
     [ ! -L "$mnt" ] && [ -d "$mnt" ] || return 1
     instance_points=$(awk -v p="$mnt" '

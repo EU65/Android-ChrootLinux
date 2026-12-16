@@ -35,16 +35,22 @@ in_chroot() {
     # 用 test 内建的 -ef 直接比较 /proc/<pid>/root 与 $MNT 的 dev+inode。
     # 原来用 readlink 判断，每次都要 fork 一个进程：943 个进程实测 17 秒，
     # WebUI 每 4 秒刷新一次就彻底卡死。-ef 是 shell 内建，全量 62ms。
-    [ "/proc/$1/root" -ef "$MNT" ] 2>/dev/null
+    [ -n "$CL_PID" ] && [ "/proc/$1/root" -ef "$MNT" ] &&
+        [ "/proc/$1/ns/mnt" -ef "/proc/$CL_PID/ns/mnt" ] 2>/dev/null
 }
 
 ACTION="${1:-list}"
+MODULE_DIR=$M LINUX_DIR=/data/local/linux mnt=$MNT
+. "$M/functions.sh" || exit 1
+. "$M/instance.sh" || exit 1
+busybox=$(detect_busybox)
+cl_discover >/dev/null || CL_PID=""
 
 case "$ACTION" in
     kill:*|killall:*)
         pid="${ACTION#kill:}"
         pid="${pid#killall:}"
-        case "$pid" in ''|*[!0-9]*) OUT="ERR=非法 PID"; emit; exit 0 ;; esac
+        case "$pid" in ''|0*|*[!0-9]*) OUT="ERR=非法 PID"; emit; exit 0 ;; esac
         if [ "$pid" = "1" ]; then OUT="ERR=拒绝结束 PID 1（init）"; emit; exit 0; fi
         if [ "$pid" = "$$" ]; then OUT="ERR=拒绝结束脚本自身"; emit; exit 0; fi
         if [ "$pid" = "$PPID" ]; then OUT="ERR=拒绝结束父进程"; emit; exit 0; fi
@@ -54,6 +60,8 @@ case "$ACTION" in
                 if ! in_chroot "$pid"; then OUT="ERR=进程 $pid 不在 chroot 内"; emit; exit 0; fi
                 ;;
         esac
+        [ "$pid" != "$CL_K" ] || { OUT="ERR=请使用实例停止按钮"; emit; exit 0; }
+        tick=$(cl_ticks "$pid") || exit 1
         _nm=$(cat "/proc/$pid/comm" 2>/dev/null)
         kill -TERM "$pid" 2>/dev/null
         _i=0
@@ -63,6 +71,8 @@ case "$ACTION" in
         done
         _how="TERM"
         if alive "$pid"; then
+            [ "$(cl_ticks "$pid")" = "$tick" ] || exit 1
+            case "$ACTION" in kill:*) in_chroot "$pid" || exit 1;; esac
             kill -9 "$pid" 2>/dev/null
             _how="TERM+KILL"
             sleep 0.3 2>/dev/null || sleep 1

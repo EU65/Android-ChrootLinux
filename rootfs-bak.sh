@@ -212,6 +212,7 @@ case "$ACTION" in
         if [ "$MODE" = webui ]; then
             cl_stop_instance "$MNT" >/dev/null 2>&1 || die "停止失败或挂载状态异常，备份中止"
         fi
+        (mnt=$MNT; . "$MODULE_DIR/instance.sh" && cl_discover strict && [ "$CL_STATE" = STOPPED ]) || die "仍有进程或挂载使用 rootfs"
         log "正在打包旧 rootfs"
         make_backup ubuntu || die "旧 rootfs 备份或校验失败"
         log "旧 rootfs 已打包为 bak：$rb_name"

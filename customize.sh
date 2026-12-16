@@ -269,15 +269,8 @@ inst_stop() {
     awk -v p="$mnt" 'index($5,p)==1 && index($5,p "/")!=1 {bad=1}
         END {exit (!NR || bad)}' /proc/self/mountinfo || return 1
     if inst_exists "$LINUX_DIR/.no_auto_stop"; then
-        [ "$_left" = 0 ] || return 1
+        . "$MODULE_DIR/instance.sh" && cl_discover strict && [ "$CL_STATE" = STOPPED ] || return 1
     else
-        kill_chroot_pids || return 1
-        chroot_power off || :
-    fi
-    for _p in /proc/[0-9]*/root; do
-        [ "$(readlink "$_p" 2>/dev/null)" != "$mnt" ] || return 1
-    done
-    if [ "$_left" != 0 ]; then
         cl_stop_instance "$mnt" || return 1
     fi
     cl_tree_clear "$mnt" && cl_root_valid "$mnt"
@@ -694,6 +687,8 @@ set_perm $MODPATH/start-$tar_name.sh 0 0 0755
 set_perm $MODPATH/stop-$tar_name.sh 0 0 0755
 set_perm $MODPATH/uninstall.sh 0 0 0755
 set_perm $MODPATH/functions.sh 0 0 0644
+set_perm "$MODPATH/instance.sh" 0 0 0644
+set_perm "$MODPATH/namespace-keeper.sh" 0 0 0700
 set_perm $MODPATH/android-profile.sh 0 0 0644
 set_perm $MODPATH/webui-local.sh 0 0 0755
 if [ -f "$MODPATH/chroot.conf" ]; then set_perm "$MODPATH/chroot.conf" 0 0 0600; fi

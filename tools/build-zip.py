@@ -17,6 +17,8 @@ FILES = [
     'chroot-linux-ubuntu.tar.gz',
     'customize.sh',
     'functions.sh',
+    'instance.sh',
+    'namespace-keeper.sh',
     'android-profile.sh',
     'module.prop',
     'service.sh',

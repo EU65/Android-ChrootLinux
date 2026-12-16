@@ -714,10 +714,27 @@
 
   // 本页操作与后台锁独立：状态刷新不能提前解除本页的互斥。
   var status = null, statusTask = null;
-  function blocked() { return busy || !status || status.BUSY === "1"; }
+  var stateLabels = {
+    RUNNING: "运行中", LEGACY: "旧实例运行中", STOPPED: "已停止", UNKNOWN: "状态未知",
+    MULTIPLE: "多个实例", RESIDUAL: "挂载残留", ORPHANED: "孤立实例", SSH_DOWN: "SSH 未运行"
+  };
+  function healthy(s) {
+    return s && s.RUN === "1" && (s.STATE === "RUNNING" || s.STATE === "LEGACY") && Number(s.MNT) > 0;
+  }
+  function stopped(s) {
+    return s && s.STATE === "STOPPED" && s.RUN === "0" && s.MNT === "0";
+  }
+  function allowed(s, allowLegacy) {
+    return s && s.BUSY === "0" && (stopped(s) || (healthy(s) && (allowLegacy || s.STATE !== "LEGACY")));
+  }
+  function blocked(allowLegacy) { return busy || !allowed(status, allowLegacy); }
   function syncControls() {
     var disabled = blocked();
-    ["btn-toggle", "btn-restart", "btn-baks", "bcreate", "brefresh"].forEach(function (id) {
+    el("btn-toggle").disabled = blocked(true);
+    el("p-kill").disabled = disabled || !procSel;
+    ["btn-restart", "btn-baks", "bcreate", "brefresh", "btn-local", "btn-auto", "btn-keep",
+     "btn-pw-edit", "btn-pw-ok", "btn-save", "btn-rename-ok", "btn-delete", "btn-mkdir-ok",
+     "f-upload", "f-mkdir", "f-mkfile", "btn-export"].forEach(function (id) {
       el(id).disabled = disabled;
     });
     el("baklist").querySelectorAll("button").forEach(function (btn) { btn.disabled = disabled; });
@@ -749,8 +766,12 @@
     }
     var s = kv(decodeOut(out, "RUN="));
     var b = el("badge");
-    if (!/^[01]$/.test(s.RUN) || !/^[01]$/.test(s.BUSY) || !/^\d+$/.test(s.MNT)) {
+    if (!/^[01]$/.test(s.RUN) || !/^[01]$/.test(s.BUSY) || !/^(\d+|unknown)$/.test(s.MNT) ||
+        !Object.prototype.hasOwnProperty.call(stateLabels, s.STATE)) {
       status = null;
+      el("mnt").textContent = "未知";
+      el("btn-mounts").hidden = true;
+      el("btn-toggle").textContent = "不可操作";
       syncControls();
       b.textContent = "状态未知";
       b.className = "badge";
@@ -759,8 +780,8 @@
     }
     status = s;
     syncControls();
-    var running = s.RUN === "1", mounted = Number(s.MNT) > 0;
-    b.textContent = s.BUSY === "1" ? "操作中" : running ? "运行中" : mounted ? "挂载残留" : "已停止";
+    var running = healthy(s);
+    b.textContent = s.BUSY === "1" ? "操作中" : stateLabels[s.STATE];
     b.className = "badge " + (running ? "on" : "off");
 
     var port = s.PORT || "?";
@@ -769,7 +790,7 @@
     /* 端口只显示一份（两个地址共用），IP 独占一行卡片不会折行 */
     el("local-ip").textContent = "127.0.0.1";
     el("local-ip").dataset.ip = "127.0.0.1";
-    if (lan) {
+    if (lan && s.LOCAL !== "1") {
       el("lan-ip").textContent = lan;
       el("lan-ip").dataset.ip = lan;
       el("addr-lan").hidden = false;
@@ -790,27 +811,43 @@
     el("btn-keep").dataset.enabled = s.KEEP;
     el("user").textContent = s.USER || "root";
     el("user").dataset.user = s.USER || "root";
-    el("mnt").textContent = s.MNT + " 个挂载点";
+    el("mnt").textContent = (s.MNT === "unknown" ? "未知" : s.MNT + " 个挂载点") + (s.NS ? " · NS " + s.NS : "");
     el("osver").textContent = s.OS || "—";
-    el("btn-mounts").hidden = !running && !mounted;
+    el("btn-mounts").hidden = !(Number(s.MNT) > 0) || s.STATE === "UNKNOWN";
 
     var tg = el("btn-toggle");
-    tg.textContent = running ? "停止" : mounted ? "清理挂载" : "启动";
-    tg.className = "btn " + (running || mounted ? "danger" : "primary");
+    tg.textContent = running ? "停止" : stopped(s) ? "启动" : "不可操作";
+    tg.className = "btn " + (running ? "danger" : "primary");
     el("hint").textContent = s.BUSY === "1" ? "后台任务执行中，请稍候"
+      : s.STATE === "MULTIPLE" ? "多个挂载环境共用此 rootfs，显示主实例挂载；请先退出其他环境"
+      : !allowed(s, true) ? "无法确认实例安全，已禁用修改操作，请检查日志"
+      : s.STATE === "LEGACY" ? "旧实例仅支持停止，停止后可重新启动"
       : running ? ("ssh root@" + (lan || "127.0.0.1") + " -p " + port)
-      : mounted ? "SSH 未运行，仍有挂载，可清理或重启"
       : "已停止，点「启动」拉起 chroot";
     return s;
   }
 
-  async function exclusive(message, action, okText) {
-    if (blocked()) return;
+  async function confirmMutation(message, okText) {
+    var before = status;
+    if (!(await confirmBox(message, okText))) return false;
+    var s = await refresh(true);
+    if (sameInstance(before, s)) return true;
+    toast("无法确认实例状态，请重新操作");
+    return false;
+  }
+  function sameInstance(before, s, allowLegacy) {
+    return allowed(s, allowLegacy) && before.STATE === s.STATE && before.NS === s.NS && before.PID === s.PID;
+  }
+  async function exclusive(message, action, okText, allowLegacy) {
+    if (blocked(allowLegacy)) return;
+    var before = status;
     setBusy(true);
     try {
       if (message && !(await confirmBox(message, okText))) return;
       var s = await refresh(true);
       if (!s || s.BUSY === "1") return toast(s ? "后台任务执行中，请稍候" : "无法确认当前状态");
+      if (!sameInstance(before, s, allowLegacy))
+        return toast("实例状态已变化，请重新操作");
       await action(s);
     } finally { setBusy(false); }
   }
@@ -847,12 +884,12 @@
   el("btn-copy").onclick = function () { readLogin(true); };
   el("btn-keep").onclick = async function () {
     var on = this.dataset.enabled !== "1";
-    if (on && !(await confirmBox("运行时持有独立唤醒锁，可能增加待机耗电。确认开启？"))) return;
+    if (on && !(await confirmMutation("运行时持有独立唤醒锁，可能增加待机耗电。确认开启？"))) return;
     this.disabled = true;
     try {
       var raw = await sh(scriptCall("webui-local.sh", on ? "on" : "off"));
       toast(String(raw || "").trim() === "OK" ? "已更新唤醒设置" : "无法更新唤醒设置");
-      await refresh();
+      await refresh(true);
     } finally { this.disabled = false; }
   };
   async function setSwitch(cmd, okMsg) {
@@ -864,16 +901,12 @@
     if (blocked()) return;
     var enable = status.LOCAL !== "1";
     if (enable && !(await confirmBox("仅本机模式只接受 127.0.0.1 连接；局域网会话会在 SSH 重启后断开。确认开启？"))) return;
-    setBusy(true);
-    try { await setSwitch(enable ? "local-on" : "local-off", enable ? "已启用仅本机，重启 SSH 后生效" : "已关闭仅本机限制，重启 SSH 后生效"); }
-    finally { setBusy(false); }
+    return exclusive("", function () { return setSwitch(enable ? "local-on" : "local-off", enable ? "已启用仅本机，重启 SSH 后生效" : "已关闭仅本机限制，重启 SSH 后生效"); });
   };
   el("btn-auto").onclick = async function () {
     if (blocked()) return;
     var enable = status.AUTO !== "1";
-    setBusy(true);
-    try { await setSwitch(enable ? "autostart-on" : "autostart-off", enable ? "已开启开机自启动" : "已关闭开机自启动"); }
-    finally { setBusy(false); }
+    return exclusive("", function () { return setSwitch(enable ? "autostart-on" : "autostart-off", enable ? "已开启开机自启动" : "已关闭开机自启动"); });
   };
   el("btn-copy-user").onclick = function () { copyText(el("user").dataset.user, "用户名已复制"); };
 
@@ -935,7 +968,7 @@
     if (a.length > 64) return toast("密码最多 64 位");
     if (!/^[A-Za-z0-9._@#%+*=!\-]+$/.test(a)) return toast("含有不允许的字符");
     if (a !== b) return toast("两次输入不一致");
-    if (!(await confirmBox("确定把 SSH 密码改成新密码？改完立即生效"))) return;
+    if (!(await confirmMutation("确定把 SSH 密码改成新密码？改完立即生效"))) return;
 
     var btn = el("btn-pw-ok");
     btn.disabled = true; btn.textContent = "修改中…";
@@ -948,7 +981,7 @@
       if (r.OK === "1") {
         closePw();
         hideLogin(); toast("密码已修改");
-        await refresh();
+        await refresh(true);
       } else {
         var msg = (r.ERR || "未知错误").trim();
         el("psheet-sub").textContent = "失败：" + msg;
@@ -1367,7 +1400,7 @@
     var pid = t.dataset.pid;
     procSel = (procSel === pid) ? null : pid;
     procTouch = Date.now();
-    el("p-kill").disabled = !procSel;
+    el("p-kill").disabled = blocked() || !procSel;
     var all = this.querySelectorAll(".pitem");
     for (var i = 0; i < all.length; i++) {
       all[i].classList.toggle("sel", all[i].dataset.pid === procSel);
@@ -1415,7 +1448,7 @@
     var row = procRows.filter(function (r) { return r.pid === procSel; })[0] || {};
     var warn = "确定结束该进程？\nPID " + procSel + "\n" + (row.name || "") +
       (procScope === "all" ? "\n\n注意：这是宿主进程，结束可能导致应用异常" : "");
-    if (!(await confirmBox(warn, "结束进程"))) return;
+    if (!(await confirmMutation(warn, "结束进程"))) return;
     var btn = el("p-kill");
     var action = (procScope === "all" ? "killall:" : "kill:") + procSel;
     btn.disabled = true;
@@ -1447,19 +1480,21 @@
     el("msheet-sub").textContent = "读取中…";
     el("mlist").innerHTML = '<div class="empty">加载中…</div>';
     var raw = await sh(scriptCall("webui-mounts.sh"));
-    if (raw === null) { el("mlist").innerHTML = '<div class="empty">无 KSU 接口</div>'; return; }
-    var out = b64utf8(raw);
-    if (!out) out = String(raw || "").replace(/\r/g, "");
-    var lines = splitRows(out);
-    var cnt = 0, items = [];
+    var lines = splitRows(decodeOut(raw, "COUNT="));
+    var header = /^COUNT=(\d+)$/.exec(lines.shift() || "");
+    var items = [];
     lines.forEach(function (l) {
-      if (l.indexOf("COUNT=") === 0) { cnt = l.slice(6) || "0"; return; }
       var p = l.split("|");
       if (p.length < 3) return;
       items.push({ path: p.slice(0, p.length - 2).join("|"), type: p[p.length - 2], dev: p[p.length - 1] });
     });
-    el("msheet-sub").textContent = "共 " + (cnt || items.length) + " 个";
-    if (!items.length) { el("mlist").innerHTML = '<div class="empty">当前没有挂载点（chroot 未运行）</div>'; return; }
+    if (!header || Number(header[1]) !== items.length || lines.length !== items.length) {
+      el("msheet-sub").textContent = "挂载数未知";
+      el("mlist").innerHTML = '<div class="empty">无法读取完整挂载列表，请重试</div>';
+      return;
+    }
+    el("msheet-sub").textContent = "共 " + items.length + " 个";
+    if (!items.length) { el("mlist").innerHTML = '<div class="empty">当前没有挂载点</div>'; return; }
     items.sort(function (a, b) { return a.path.localeCompare(b.path); });
     el("mlist").innerHTML = "";
     items.forEach(function (it) {
@@ -1489,7 +1524,7 @@
     for (var i = 0; i < 45 && Date.now() < deadline; i++) {
       await new Promise(function (resolve) { setTimeout(resolve, 1000); });
       var s = await refresh(true);
-      if (s && s.RUN === "1" && s.BUSY === "0") {
+      if (healthy(s) && s.BUSY === "0") {
         toast(restart ? "重启完成" : "启动完成");
         return;
       }
@@ -1501,22 +1536,20 @@
     toast("正在停止…");
     var ok = await checked("sh " + M + "/stop-chroot-linux-ubuntu.sh");
     var s = await refresh(true);
-    if (!ok || !s || s.BUSY !== "0" || s.RUN !== "0" || Number(s.MNT) !== 0) {
+    if (!ok || !stopped(s) || s.BUSY !== "0") {
       toast(!ok ? "停止失败，请检查日志" : "未能确认 SSH 已停止且挂载已清理");
       return false;
     }
     return true;
   }
 
-  function needsStop(s) { return s.RUN === "1" || Number(s.MNT) > 0; }
   el("btn-toggle").onclick = function () {
-    if (blocked()) return;
-    var stop = needsStop(status);
+    if (blocked(true)) return;
+    var stop = healthy(status);
     return exclusive(stop ? "停止并清理挂载会终止 chroot 内所有进程（含 SSH 会话），继续？" : "", async function (s) {
-      if (stop !== needsStop(s)) return toast("状态已变化，请重新操作");
       if (!stop) return doStart(false);
       if (await doStop()) toast("已停止并清理挂载");
-    });
+    }, undefined, stop);
   };
 
   el("btn-restart").onclick = function () {
@@ -1819,7 +1852,7 @@
 
   el("btn-delete").onclick = async function () {
     if (!ctxFile) return;
-    if (!(await confirmBox("确定删除？\n" + ctxFile.path + "\n删除不可恢复", "删除"))) return;
+    if (!(await confirmMutation("确定删除？\n" + ctxFile.path + "\n删除不可恢复", "删除"))) return;
     if (!(await checked("rm -rf " + q(ctxFile.path)))) return toast("删除失败");
     toast("已删除");
     closeSheet();
@@ -1860,7 +1893,6 @@
 
   el("btn-mkdir-ok").onclick = async function () {
     var btn = el("btn-mkdir-ok");
-    if (btn.disabled) return;
     var n = el("mkdir-input").value.trim();
     if (!n || n === "." || n === ".." || n.indexOf("/") >= 0) return toast("请输入有效名称");
     var full = q((CUR === "/" ? "" : CUR) + "/" + n);
@@ -1914,6 +1946,17 @@
     e.preventDefault();
   });
 
+  // 已打开的弹层也必须在写入前重新核实实例。
+  function guardMutation(id, event) {
+    var button = el(id), handler = button[event];
+    button[event] = function (e) {
+      return exclusive("", function () { return handler.call(button, e); });
+    };
+  }
+  ["btn-save", "btn-rename-ok", "btn-delete", "btn-export", "btn-mkdir-ok", "btn-pw-ok", "p-kill", "btn-keep"].forEach(function (id) {
+    guardMutation(id, "onclick");
+  });
+  guardMutation("file-picker", "onchange");
   syncControls();
   refresh();
   logStart();

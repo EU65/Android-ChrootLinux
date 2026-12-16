@@ -1,8 +1,15 @@
 #!/system/bin/sh
 # WebUI 状态采集
 # KSU 的 ksu.exec 只回传「最后一行」，所以 WEBUI_B64=1 时整段 base64 成单行。
-M=/data/adb/modules/ChrootLinux
-[ -d "$M" ] || M=/data/adb/modules_update/ChrootLinux
+MODULE_DIR=$(cd "$(dirname "$0")" && pwd) || exit 1
+LINUX_DIR=/data/local/linux
+mnt=$LINUX_DIR/ubuntu
+if [ ! -d "$mnt" ] && [ -d "$LINUX_DIR/chroot-linux-ubuntu" ]; then
+    mnt=$LINUX_DIR/chroot-linux-ubuntu
+fi
+. "$MODULE_DIR/functions.sh" || exit 1
+busybox=$(detect_busybox)
+M=$MODULE_DIR
 
 P=$(grep '^PORT=' "$M/chroot.conf" 2>/dev/null | cut -d= -f2)
 [ -z "$P" ] && P="?"
@@ -19,30 +26,27 @@ for d in wlan0 eth0 wlan1; do
     esac
 done
 
-MODULE_DIR=$M
-LINUX_DIR=/data/local/linux
-mnt=$LINUX_DIR/ubuntu
-if [ ! -d "$mnt" ] && [ -d "$LINUX_DIR/chroot-linux-ubuntu" ]; then
-    mnt=$LINUX_DIR/chroot-linux-ubuntu
-fi
-. "$M/functions.sh" || exit 1
-busybox=$(detect_busybox)
-[ -x "$busybox" ] || exit 1
-command -v cl_busy >/dev/null && command -v chroot_sshd_pid >/dev/null || exit 1
-# 锁在采样期间释放时，本次仍按忙处理，避免把中间状态当成最终结果。
+# 锁在采样期间释放时，本次仍按忙处理。
 BUSY=0
 cl_busy >/dev/null && BUSY=1
+if [ -x "$busybox" ] && [ -r "$MODULE_DIR/instance.sh" ] &&
+    . "$MODULE_DIR/instance.sh" && cl_discover strict >/dev/null; then
+    case "$CL_STATE" in
+        RUNNING|LEGACY|STOPPED|UNKNOWN|MULTIPLE|RESIDUAL|ORPHANED|SSH_DOWN) ;;
+        *) CL_STATE=UNKNOWN ;;
+    esac
+else
+    CL_STATE=UNKNOWN CL_NS= CL_PID= CL_COUNT=unknown
+fi
+case "$CL_COUNT" in ''|*[!0-9]*) CL_COUNT=unknown ;; esac
 R=0
-chroot_sshd_pid "$P" >/dev/null && R=1
+chroot_sshd_pid "$P" >/dev/null 2>&1 && R=1
 KEEP=0
 [ ! -f "$M/keepawake" ] || KEEP=1
 LOCAL=0
 [ ! -f "$M/local_only" ] || LOCAL=1
 AUTO=1
 [ ! -f "$M/autostart_off" ] || AUTO=0
-
-# 仅统计根目录本身及其子挂载；读取失败不能当作已全部卸载。
-N=$(awk -v base="$mnt" '$2 == base || index($2, base "/") == 1 { n++ } END { print n+0 }' /proc/mounts 2>/dev/null) || exit 1
 
 OS=""
 [ -f /data/local/linux/rootfs-version.txt ] && OS=$(tr -d '\r\n' < /data/local/linux/rootfs-version.txt 2>/dev/null)
@@ -58,7 +62,10 @@ KEEP=$KEEP
 LOCAL=$LOCAL
 AUTO=$AUTO
 LAN=$LAN
-MNT=$N
+MNT=$CL_COUNT
+STATE=$CL_STATE
+NS=$CL_NS
+PID=$CL_PID
 OS=$OS"
 
 if [ -n "$WEBUI_B64" ]; then

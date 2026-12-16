@@ -30,6 +30,10 @@ if [ "$SELFTEST" != 1 ]; then
     . "$M/functions.sh" || fail '加载模块失败'
     busybox=$(detect_busybox)
     cl_lock || fail '系统正忙，稍后重试'
+    trap cl_unlock EXIT
+    MODULE_DIR=$M LINUX_DIR=/data/local/linux mnt=$ROOTFS
+    . "$MODULE_DIR/instance.sh" && cl_discover strict || fail '实例检查失败'
+    case "$CL_STATE" in RUNNING|LEGACY|SSH_DOWN) :;; *) fail '实例未就绪或存在冲突';; esac
 fi
 
 # 在 rootfs 内执行（自测时直接本机执行）
@@ -37,7 +41,7 @@ runfs() {
     if [ "$SELFTEST" = "1" ]; then
         "$@" 2>/dev/null
     else
-        chroot "$ROOTFS" /usr/bin/env -i \
+        cl_enter account /usr/bin/env -i \
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             HOME=/root TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
             PYTHONWARNINGS=ignore "$@" 2>/dev/null
@@ -138,7 +142,7 @@ chmod 755 "$PYF" 2>/dev/null
 if [ "$SELFTEST" = "1" ]; then
     RES=$(python3 -W ignore "$PYF" "$PW" "$NH" "$SHADOW_HOST" 2>/dev/null)
 else
-    RES=$(chroot "$ROOTFS" /usr/bin/env -i \
+    RES=$(cl_enter account /usr/bin/env -i \
         PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         HOME=/root TMPDIR=/tmp TMP=/tmp TEMP=/tmp PYTHONWARNINGS=ignore \
         /usr/bin/python3 /tmp/_webui_pw.py "$PW" "$NH" "$SHADOW_IN" 2>/dev/null)

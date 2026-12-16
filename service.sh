@@ -66,7 +66,9 @@ fi
 cl_lock || { bllog '[-] 另一项操作正在运行或无法加锁'; exit 1; }
 PORT=$(chroot_port_ensure) || { echo "无效的 SSH 端口"; exit 1; }
 unset LD_PRELOAD PREFIX
-start_chroot_services || { bllog '[-] 启动失败'; exit 1; }
+. "$MODULE_DIR/instance.sh" || exit 1
+trap cl_unlock EXIT
+cl_start_instance || { bllog '[-] 启动失败'; exit 1; }
 cl_unlock
 
 #显示IP地址
