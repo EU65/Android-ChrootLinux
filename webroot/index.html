@@ -1471,7 +1471,7 @@
     procBusy = true;
     var box = el("plist");
     try {
-      var raw = await sh(scriptCall("webui-procs.sh", procScope === "all" ? "all" : ""));
+      var raw = await sh(scriptCall("webui-procs.sh", requestedScope === "all" ? "all" : ""));
       if (requestedScope !== procScope) return;
       if (raw === null) { box.innerHTML = '<div class="empty">无 KSU 接口</div>'; return; }
       var out = b64utf8(raw);
