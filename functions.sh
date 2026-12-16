@@ -820,10 +820,12 @@ start_guest_autostart() {
         case "$name" in ''|.*) continue ;; esac
         [ -x "$f" ] || continue
         bllog "[*] 启动自定义服务：$name"
-        "$busybox" chroot "$mnt" /usr/bin/env -i \
+        # 放到独立会话后台执行：脚本可以是常驻前台进程（如 serve），不会阻塞本模块启动。
+        "$busybox" setsid "$busybox" chroot "$mnt" /usr/bin/env -i \
             PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             HOME=/root TERM=dumb TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
-            "/run/chrootlinux/$name" </dev/null >>"$mnt/var/log/autostart.log" 2>&1 || return 1
+            "/run/chrootlinux/$name" </dev/null >>"$mnt/var/log/autostart.log" 2>&1 &
+        "$busybox" sleep 0.3
     done
     return 0
 }
