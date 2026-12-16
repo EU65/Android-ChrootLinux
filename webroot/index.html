@@ -1337,12 +1337,14 @@
   function setScope(s) {
     if (procScope === s && procRows.length) return;
     procScope = s;
+    procLimit = PROC_PAGE;
+    procSel = null;
+    procRows = [];
+    procEls = {};
     el("p-scope-chroot").classList.toggle("primary", s === "chroot");
     el("p-scope-all").classList.toggle("primary", s === "all");
-    procSel = null;
-    procEls = {};
-    procRows = [];
-    procLimit = PROC_PAGE;
+    el("p-count").textContent = "加载中…";
+    el("p-more").hidden = true;
     el("plist").innerHTML = '<div class="empty">加载中…</div>';
     loadProcs(true);
   }
