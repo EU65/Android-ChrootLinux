@@ -601,6 +601,28 @@ inst_install() (
     exit 0
 )
 
+# 在改动 rootfs 前同步开关；关闭的开关也要清除更新目录中的旧标记。
+inst_sync_flags() {
+    local _flag _src _dst
+    [ "$OLD_MODULE" != "$MODPATH" ] || return 0
+    [ -d "$OLD_MODULE" ] || return 0
+    for _flag in local_only autostart_off keepawake; do
+        _src="$OLD_MODULE/$_flag"
+        _dst="$MODPATH/$_flag"
+        [ ! -L "$_src" ] && [ ! -L "$_dst" ] || return 1
+        if [ -f "$_src" ]; then
+            if [ ! -e "$_dst" ]; then
+                (umask 077; touch "$_dst") || return 1
+            fi
+            [ -f "$_dst" ] || return 1
+        else
+            [ ! -e "$_src" ] && rm -f "$_dst" || return 1
+        fi
+    done
+}
+
+inst_sync_flags || abort "! 无法继承模块开关，停止安装，请检查旧模块和更新目录"
+
 if [ -f "$MODPATH/module-only.flag" ]; then
     cl_root_valid "$mnt" || abort "! 此更新包只适用于已安装的完整 Ubuntu 系统"
     inst_keep_config || abort "! 原模块配置缺失或异常，停止更新"
@@ -675,7 +697,6 @@ set_perm $MODPATH/functions.sh 0 0 0644
 set_perm $MODPATH/android-profile.sh 0 0 0644
 set_perm $MODPATH/webui-local.sh 0 0 0755
 if [ -f "$MODPATH/chroot.conf" ]; then set_perm "$MODPATH/chroot.conf" 0 0 0600; fi
-if [ -f "$OLD_MODULE/keepawake" ]; then touch "$MODPATH/keepawake"; fi
 set_perm $MODPATH/set.sh 0 0 0755
 #WebUI 辅助脚本（状态采集/列目录/同步模块描述）
 set_perm $MODPATH/webui-status.sh 0 0 0755
