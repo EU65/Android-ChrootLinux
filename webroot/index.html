@@ -103,8 +103,6 @@
   /* 进程页 */
   .pbar-warn{font-size:11px;color:var(--dim);margin:0 2px 10px;line-height:1.5}
   /* 走文档流：底部导航收起时按钮不会悬在半空，也不会压住列表末项。 */
-  .pkill{display:flex;justify-content:flex-end;gap:8px;padding:8px 0 0}
-  .pkill .btn.mini{padding:7px 12px;font-size:12px}
 
   .card{padding:4px 16px;margin-bottom:14px}
   .row{display:flex;align-items:center;gap:10px;padding:13px 0;border-bottom:1px solid rgba(255,255,255,.07)}
@@ -242,9 +240,11 @@
   .pmeta b{font-weight:600;color:#a8b8cc}
   .prss{grid-column:2;grid-row:1;font-size:11.5px;font-weight:650;
     color:#9fd0ff;font-family:ui-monospace,Menlo,Consolas,monospace;white-space:nowrap}
-  .pstate{grid-column:2;grid-row:2;justify-self:end;font-size:9.5px;
-    padding:1px 6px;border-radius:999px;border:1px solid var(--stroke);color:var(--dim)}
-  .pstate.z{color:#ffc9c9;border-color:rgba(255,123,123,.4)}
+  .pkillbtn{grid-column:2;grid-row:2;justify-self:end;align-self:center;
+    white-space:nowrap;line-height:16px;font:11px/1 system-ui;padding:5px 9px;border-radius:999px;
+    border:1px solid rgba(255,123,123,.4);background:rgba(255,123,123,.08);color:#ffc9c9}
+  .pkillbtn:disabled{opacity:.4}
+  .pkillbtn:active{background:rgba(255,123,123,.2)}
   .pswitch{display:flex;gap:0;margin-bottom:10px;flex:0 0 auto;
     background:rgba(0,0,0,.28);border-radius:999px;padding:3px;border:1px solid var(--stroke)}
   .pswitch button{flex:1;border:0;background:transparent;color:var(--dim);font:inherit;
@@ -310,9 +310,9 @@
   .prss{font:600 13px system-ui;font-variant-numeric:tabular-nums}
   .pmeta{grid-row:2;align-items:center;gap:3px 10px;font:12px/1.55 system-ui;color:#b2bfd2;font-variant-numeric:tabular-nums}
   .pmeta span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .pstate{align-self:center;white-space:nowrap;line-height:16px;font-size:11px;padding:2px 8px}
   .pdetail{white-space:pre-line;grid-column:1/-1;display:none;font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:#b6c6df}
   .pitem.sel .pdetail{display:block}
+  .pdetail{padding-top:2px}
   #page-status .row:not(.pwwrap)>span:first-child{flex:0 0 7em}
   #page-status .row:not(.pwwrap)>b{min-width:0;overflow-wrap:anywhere;word-break:normal}
   #page-status .row>.btn{flex:none;white-space:nowrap}
@@ -462,7 +462,6 @@
       <div class="plist" id="plist"><div class="empty">加载中…</div></div>
     </section>
     <button class="pmore" id="p-more">显示更多</button>
-    <div class="pkill" id="p-killbox" hidden><button class="btn danger mini" id="p-kill" disabled>结束进程</button></div>
 
   </div>
 
@@ -763,13 +762,13 @@
   function syncControls() {
     var disabled = blocked();
     el("btn-toggle").disabled = blocked(true);
-    el("p-kill").disabled = disabled || !procSel;
     ["btn-restart", "btn-baks", "bcreate", "brefresh", "btn-local", "btn-auto", "btn-keep",
      "btn-pw-edit", "btn-pw-ok", "btn-save", "btn-rename-ok", "btn-delete", "btn-mkdir-ok",
      "f-upload", "f-mkdir", "f-mkfile", "btn-export"].forEach(function (id) {
       el(id).disabled = disabled;
     });
     el("baklist").querySelectorAll("button").forEach(function (btn) { btn.disabled = disabled; });
+    el("plist").querySelectorAll(".pkillbtn").forEach(function (btn) { btn.disabled = disabled; });
   }
   function setBusy(b) {
     busy = b;
@@ -1341,12 +1340,11 @@
     procScope = s;
     el("p-scope-chroot").classList.toggle("primary", s === "chroot");
     el("p-scope-all").classList.toggle("primary", s === "all");
-    procSel = null; el("p-killbox").hidden = true;
+    procSel = null;
     procEls = {};
     procRows = [];
     procLimit = PROC_PAGE;
     el("plist").innerHTML = '<div class="empty">加载中…</div>';
-    el("p-kill").disabled = true;
     loadProcs(true);
   }
   el("p-scope-chroot").onclick = function () { setScope("chroot"); };
@@ -1362,10 +1360,6 @@
     if (procTimer) { clearInterval(procTimer); procTimer = null; }
   }
 
-  function stateLabel(st) {
-    var m = { R: "运行中", S: "等待", D: "阻塞", Z: "僵尸", T: "停止", t: "调试暂停", X: "结束", I: "空闲" };
-    return m[st] || st || "?";
-  }
 
   /* 每个 pid 只建一次 DOM，刷新时改文本而不是重建 */
   function procEl(r) {
@@ -1375,12 +1369,14 @@
     d.className = "pitem";
     d.dataset.pid = r.pid;
     var n = document.createElement("div"); n.className = "pname";
-    var s = document.createElement("div"); s.className = "prss";
+    var z = document.createElement("div"); z.className = "prss";
     var m = document.createElement("div"); m.className = "pmeta";
-    var t = document.createElement("div"); t.className = "pstate";
+    var kb = document.createElement("button");
+    kb.className = "pkillbtn"; kb.type = "button"; kb.textContent = "结束";
+    kb.dataset.pid = r.pid; kb.setAttribute("aria-label", "结束进程 " + r.pid);
     var detail = document.createElement("div"); detail.className = "pdetail";
-    d.appendChild(n); d.appendChild(s); d.appendChild(m); d.appendChild(t); d.appendChild(detail);
-    e = { root: d, detail: detail, name: n, rss: s, meta: m, state: t, key: "" };
+    d.appendChild(n); d.appendChild(z); d.appendChild(m); d.appendChild(kb); d.appendChild(detail);
+    e = { root: d, detail: detail, kill: kb, name: n, rss: z, meta: m, key: "", dkey: "" };
     procEls[r.pid] = e;
     return e;
   }
@@ -1409,38 +1405,34 @@
     if (!procRows.length) {
       box.innerHTML = '<div class="empty">' + (procScope === "chroot" ? "未发现 Ubuntu 进程" : "没有进程") + "</div>";
       procEls = {};
+      syncMore();
       return;
     }
-    var aliveMap = {}, shown = procShown();
+    var aliveMap = {}, shown = procShown(), frag = document.createDocumentFragment();
     for (i = 0; i < shown; i++) {
       var r = procRows[i];
       var e = procEl(r);
       aliveMap[r.pid] = 1;
       var title = r.name.split(/\s+/)[0].split("/").pop().replace(/:$/, "") || r.name;
       if (e.name.textContent !== title) e.name.textContent = title;
-      e.detail.textContent = "父进程 PID " + r.ppid + " · CPU 用时 " + elapsed(r.cpu) + "\n" + r.name;
+      var dkey = r.ppid + "|" + r.cpu + "|" + r.name;
+      if (e.dkey !== dkey) {
+        e.dkey = dkey;
+        e.detail.textContent = "父进程 PID " + r.ppid + " · CPU 用时 " + elapsed(r.cpu) + "\n" + r.name;
+      }
       var rssTxt = fmtSize(r.rss * 1024);
       if (e.rss.textContent !== rssTxt) e.rss.textContent = rssTxt;
       procSetMeta(e, r);
-      var lbl = stateLabel(r.state);
-      if (e.state.textContent !== lbl) e.state.textContent = lbl;
-      var cls = "pstate" + ((r.state === "Z" || r.state === "D") ? " z" : "");
-      if (e.state.className !== cls) e.state.className = cls;
+      e.kill.disabled = blocked();
       var sel = (procSel === r.pid);
       if (e.root.classList.contains("sel") !== sel) e.root.classList.toggle("sel", sel);
-      if (sel && el("p-killbox").parentNode !== e.detail) e.detail.appendChild(el("p-killbox"));
-      if (box.children[i] !== e.root) box.insertBefore(e.root, box.children[i] || null);
-      if (i === 0) e.root.dataset.first = "1";
+      frag.appendChild(e.root);
     }
     for (var pid in procEls) {
-      if (!aliveMap[pid]) {
-        var old = procEls[pid].root;
-        if (old.parentNode) old.parentNode.removeChild(old);
-        delete procEls[pid];
-      }
+      if (!aliveMap[pid]) delete procEls[pid];
     }
-    var em = box.querySelector(".empty");
-    if (em && em.parentNode) em.parentNode.removeChild(em);
+    box.textContent = "";
+    box.appendChild(frag);
     syncMore();
   }
 
@@ -1453,21 +1445,18 @@
 
   /* 事件委托：列表刷新不会把点击吃掉 */
   el("plist").addEventListener("click", function (ev) {
+    var hit = ev.target.closest ? ev.target.closest(".pkillbtn") : null;
+    if (hit) {
+      if (!hit.disabled) killProc(hit.dataset.pid);
+      return;
+    }
     if (ev.target.closest && ev.target.closest(".pdetail")) return;
     var t = ev.target;
     while (t && t !== this && !(t.classList && t.classList.contains("pitem"))) t = t.parentNode;
     if (!t || !t.classList || !t.classList.contains("pitem")) return;
     var pid = t.dataset.pid;
     procSel = (procSel === pid) ? null : pid;
-    var kb = el("p-killbox");
-    if (procSel) {
-      var row = procRows.filter(function (r) { return r.pid === procSel; })[0];
-      var pe = row && procEls[row.pid];
-      if (pe) pe.detail.appendChild(kb); else procSel = null;
-    }
-    kb.hidden = !procSel;
     procTouch = Date.now();
-    el("p-kill").disabled = blocked() || !procSel;
     var all = this.querySelectorAll(".pitem");
     for (var i = 0; i < all.length; i++) {
       all[i].classList.toggle("sel", all[i].dataset.pid === procSel);
@@ -1502,10 +1491,7 @@
       procRows = rows;
       el("p-count").textContent = (cnt || procRows.length) + " 个进程 · 按内存占用从高到低排列";
       syncMore();
-      if (procSel && !procRows.some(function (r) { return r.pid === procSel; })) {
-        procSel = null; el("p-killbox").hidden = true;
-        el("p-kill").disabled = true;
-      }
+      if (procSel && !procRows.some(function (r) { return r.pid === procSel; })) procSel = null;
       renderProcs();
     } finally {
       procBusy = false;
@@ -1525,16 +1511,13 @@
     }); });
   };
 
-  el("p-kill").onclick = async function () {
-    if (!procSel || procBusy) return;
-    var row = procRows.filter(function (r) { return r.pid === procSel; })[0] || {};
-    var warn = "确定结束该进程？\nPID " + procSel + "\n" + (row.name || "") +
-      (procScope === "all" ? "\n\n注意：此列表包含系统进程，结束后可能影响手机运行" : "");
+  async function killProc(pid) {
+    if (!pid || procBusy || blocked()) return;
+    var row = procRows.filter(function (r) { return r.pid === pid; })[0] || {};
+    var warn = "确定结束该进程？\nPID " + pid + "\n" + (row.name || "") +
+      (procScope === "all" ? "\n\n此列表包含系统进程，结束后可能影响手机运行" : "");
     if (!(await confirmMutation(warn, "结束进程"))) return;
-    var btn = el("p-kill");
-    var action = (procScope === "all" ? "killall:" : "kill:") + procSel;
-    btn.disabled = true;
-    btn.textContent = "结束中…";
+    var action = (procScope === "all" ? "killall:" : "kill:") + pid;
     try {
       var raw = await sh(scriptCall("webui-procs.sh", action));
       var out = b64utf8(raw) || String(raw || "");
@@ -1544,13 +1527,11 @@
       else if (em) toast("失败：" + em[1]);
       else toast("未能确认操作结果");
     } finally {
-      procSel = null; el("p-killbox").hidden = true;
-      btn.textContent = "结束进程";
-      btn.disabled = true;
+      procSel = null;
       procTouch = 0;
       await loadProcs(true);
     }
-  };
+  }
 
   /* ---------- 挂载点弹层 ---------- */
   function closeMounts() { el("msheet").classList.remove("on"); }
@@ -2038,7 +2019,7 @@
       return exclusive("", function () { return handler.call(button, e); });
     };
   }
-  ["btn-save", "btn-rename-ok", "btn-delete", "btn-export", "btn-mkdir-ok", "btn-pw-ok", "p-kill", "btn-keep"].forEach(function (id) {
+  ["btn-save", "btn-rename-ok", "btn-delete", "btn-export", "btn-mkdir-ok", "btn-pw-ok", "btn-keep"].forEach(function (id) {
     guardMutation(id, "onclick");
   });
   guardMutation("file-picker", "onchange");
