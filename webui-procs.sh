@@ -35,8 +35,10 @@ in_chroot() {
     # 用 test 内建的 -ef 直接比较 /proc/<pid>/root 与 $MNT 的 dev+inode。
     # 原来用 readlink 判断，每次都要 fork 一个进程：943 个进程实测 17 秒，
     # WebUI 每 4 秒刷新一次就彻底卡死。-ef 是 shell 内建，全量 62ms。
-    [ -n "$CL_PID" ] && [ "/proc/$1/root" -ef "$MNT" ] &&
-        [ "/proc/$1/ns/mnt" -ef "/proc/$CL_PID/ns/mnt" ] 2>/dev/null
+    # 只比 /proc/<pid>/root 的 dev+inode：-ef 是 shell 内建，全量扫描不需要 fork。
+    # 不要求挂载命名空间相同：由 setsid/nohup 拉起的服务（如 opencode serve）会自带
+    # mount namespace，但仍属于本 rootfs，漏判会让它们从列表里消失。
+    [ "/proc/$1/root" -ef "$MNT" ] 2>/dev/null
 }
 
 ACTION="${1:-list}"

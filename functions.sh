@@ -704,7 +704,8 @@ unmount_linux_chroot() {
 
 # 仅停止本 rootfs 内的进程。再次发信号前复查 root，先给服务退出时间。
 cl_same_guest() {
-    [ "$1/root" -ef "$mnt" ] && [ "$1/ns/mnt" -ef /proc/self/ns/mnt ]
+    # 只看 root 是否指向本 rootfs；守护进程自建 mount namespace 时仍属本实例。
+    [ "$1/root" -ef "$mnt" ]
 }
 kill_chroot_pids() {
     local path pid left="" n next
