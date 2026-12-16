@@ -102,8 +102,8 @@
 
   /* 进程页 */
   .pbar-warn{font-size:11px;color:var(--dim);margin:0 2px 10px;line-height:1.5}
-  .pkill{position:sticky;bottom:0;display:flex;gap:8px;padding:10px 0 2px;
-    background:linear-gradient(180deg,transparent,rgba(10,14,20,.9) 30%)}
+  /* 走文档流：底部导航收起时按钮不会悬在半空，也不会压住列表末项。 */
+  .pkill{display:flex;gap:8px;padding:10px 0 0}
 
   .card{padding:4px 16px;margin-bottom:14px}
   .row{display:flex;align-items:center;gap:10px;padding:13px 0;border-bottom:1px solid rgba(255,255,255,.07)}
@@ -292,7 +292,14 @@
   #page-procs .pathbar{display:grid;grid-template-columns:1fr 1fr auto;gap:6px;padding:6px;border-radius:19px}
   #page-procs .pathbar button{min-height:38px;padding:6px 10px;font-size:13px;white-space:nowrap}
   #page-procs .card{border-radius:18px;margin-bottom:8px}
-  .pitem{padding:13px 5px;gap:6px 10px;align-items:center}
+  /* 实色底 + 隔离布局：滚动时不再反复重算毛玻璃，进程多时也不拖慢 WebView。 */
+  #page-procs .card{background:#121821;backdrop-filter:none;-webkit-backdrop-filter:none;
+    box-shadow:0 2px 10px rgba(0,0,0,.3);overflow:hidden}
+  #page-procs .plist{contain:content;overflow-anchor:none}
+  .pitem{padding:13px 5px;gap:6px 10px;align-items:center;content-visibility:auto;contain-intrinsic-size:auto 74px}
+  .pmore{display:none;width:100%;margin:10px 0 0;padding:12px;font-size:13px;
+    background:rgba(255,255,255,.06);color:#cfdcf0;border:1px solid var(--stroke);border-radius:14px}
+  .pmore.on{display:block}
   .pname{font-size:15px;font-weight:600}
   .prss{font:600 13px system-ui;font-variant-numeric:tabular-nums}
   .pmeta{grid-row:2;align-items:center;gap:3px 10px;font:12px/1.55 system-ui;color:#b2bfd2;font-variant-numeric:tabular-nums}
@@ -300,8 +307,7 @@
   .pstate{align-self:center;white-space:nowrap;line-height:16px;font-size:11px;padding:2px 8px}
   .pdetail{white-space:pre-line;grid-column:1/-1;display:none;font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:#b6c6df}
   .pitem.sel .pdetail{display:block}
-  .pkill{bottom:calc(86px + env(safe-area-inset-bottom));padding:6px 0;z-index:2}
-  #p-note{margin:6px 2px 10px;font-size:12px;line-height:1.55;color:#a8b8cc}
+  #p-note{margin:8px 2px 0}
   #page-status .row:not(.pwwrap)>span:first-child{flex:0 0 7em}
   #page-status .row:not(.pwwrap)>b{min-width:0;overflow-wrap:anywhere;word-break:normal}
   #page-status .row>.btn{flex:none;white-space:nowrap}
@@ -450,7 +456,8 @@
     <section class="glass card" style="padding:0 14px">
       <div class="plist" id="plist" style="max-height:none"><div class="empty">加载中…</div></div>
     </section>
-    <p id="p-note">点选进程可查看详情。</p>
+    <button class="pmore" id="p-more">显示更多</button>
+    <p class="hint" id="p-note">点选进程可查看详情。</p>
     <div class="pkill" hidden>
       <button class="btn danger" id="p-kill" disabled style="flex:1">结束所选进程</button>
     </div>
@@ -1318,6 +1325,14 @@
   var procEls = {};              /* pid -> 复用的 DOM 节点 */
   var procBusy = false;          /* 防止并发刷新 */
   var procTouch = 0;             /* 上次用户点击时间 */
+  var PROC_PAGE = 60, procLimit = PROC_PAGE;
+
+  function procShown() { return Math.min(procRows.length, procLimit); }
+  function syncMore() {
+    var more = el("p-more"), left = procRows.length - procShown();
+    more.hidden = left <= 0;
+    more.textContent = "显示更多（还有 " + Math.max(0, left) + " 个）";
+  }
 
   function setScope(s) {
     if (procScope === s && procRows.length) return;
@@ -1328,6 +1343,7 @@
     procSel = null; el("p-kill").parentNode.hidden = true;
     procEls = {};
     procRows = [];
+    procLimit = PROC_PAGE;
     el("plist").innerHTML = '<div class="empty">加载中…</div>';
     el("p-kill").disabled = true;
     loadProcs(true);
@@ -1394,8 +1410,8 @@
       procEls = {};
       return;
     }
-    var aliveMap = {};
-    for (i = 0; i < procRows.length; i++) {
+    var aliveMap = {}, shown = procShown();
+    for (i = 0; i < shown; i++) {
       var r = procRows[i];
       var e = procEl(r);
       aliveMap[r.pid] = 1;
@@ -1412,6 +1428,7 @@
       var sel = (procSel === r.pid);
       if (e.root.classList.contains("sel") !== sel) e.root.classList.toggle("sel", sel);
       if (box.children[i] !== e.root) box.insertBefore(e.root, box.children[i] || null);
+      if (i === 0) e.root.dataset.first = "1";
     }
     for (var pid in procEls) {
       if (!aliveMap[pid]) {
@@ -1422,6 +1439,14 @@
     }
     var em = box.querySelector(".empty");
     if (em && em.parentNode) em.parentNode.removeChild(em);
+    syncMore();
+  }
+
+  /* 后台刷新不改变阅读位置：只在列表可滚动且用户没在顶部时才明显跳动。 */
+  function keepProcScroll(fn) {
+    var box = el("plist"), top = box.scrollTop;
+    fn();
+    if (box.scrollTop !== top) box.scrollTop = top;
   }
 
   /* 事件委托：列表刷新不会把点击吃掉 */
@@ -1467,6 +1492,7 @@
       });
       procRows = rows;
       el("p-count").textContent = (cnt || procRows.length) + " 个进程 · 按内存占用从高到低排列";
+      syncMore();
       if (procSel && !procRows.some(function (r) { return r.pid === procSel; })) {
         procSel = null; el("p-kill").parentNode.hidden = true;
         el("p-kill").disabled = true;
@@ -1477,7 +1503,18 @@
       if (requestedScope !== procScope) loadProcs(true);
     }
   }
-  el("p-refresh").onclick = function () { loadProcs(true); };
+  el("p-more").onclick = function () { procLimit += PROC_PAGE; renderProcs(); };
+  el("p-refresh").onclick = function () {
+    procTouch = 0;
+    var btn = this;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    /* 先让这次点击完成一帧绘制，再发起会阻塞 WebView 的 ksu.exec。 */
+    requestAnimationFrame(function () { requestAnimationFrame(function () {
+      loadProcs(true).then(function () { btn.disabled = false; },
+        function () { btn.disabled = false; });
+    }); });
+  };
 
   el("p-kill").onclick = async function () {
     if (!procSel || procBusy) return;
