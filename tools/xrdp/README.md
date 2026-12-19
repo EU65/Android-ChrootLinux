@@ -24,3 +24,20 @@ h=/usr/lib/aarch64-linux-gnu/xrdp/waitforx
 - 仅供手机本机访问时，将 `/etc/xrdp/xrdp.ini` 的 `[Globals]` 设置为 `port=tcp://127.0.0.1:3389`；其他段的端口不改。更改监听需要重启监听进程。使用强密码，避免给临时账户授予 sudo。
 - 需要自启动时，检查已有脚本后执行 `install -m 0755 ./xrdp-autostart /run/chrootlinux/xrdp-autostart`。Ubuntu 的 init 脚本已经负责 socksetup。
 - 登录后检查 `/var/log/xrdp.log` 的 `connected to Xorg_pid=`、`Connecting to chansrv`、`memory_allocation_complete`，并在客户端确认面板、桌面图标与窗口可见。已有桌面重连不会测试 waitforx，冷启动需另建会话。
+
+## XFCE 中文显示为带数字的方框
+
+若 `locale` 已是 `zh_CN.UTF-8`，但桌面用户执行 `fc-list :lang=zh-cn family` 没有输出，说明缺少中文字体。若 Ubuntu 可读取 Android 的 Noto CJK，可在 Ubuntu 内以 root 建立持久链接，不必复制字体：
+
+```sh
+d=/usr/local/share/fonts/android-cjk
+mkdir -p "$d"
+for f in /system/fonts/NotoSansCJK-Regular.ttc /system/fonts/NotoSerifCJK-Regular.ttc; do
+    [ -r "$f" ] || continue
+    [ -e "$d/${f##*/}" ] || ln -s "$f" "$d/"
+done
+fc-cache -f /usr/local/share/fonts
+fc-list :lang=zh-cn family | sort -u
+```
+
+若没有可用的系统字体，可改用 `apt install fonts-noto-cjk`。在 XFCE 会话内以桌面用户执行 `xfce4-panel --restart` 刷新菜单，其他已启动的应用可能也需要重新打开。
