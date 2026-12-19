@@ -1,0 +1,10 @@
+#!/bin/sh
+# sesman probes :N before Xorg is ready. Keep libxcb off TCP during retries;
+# leave authentication, timeout, RandR checks and exit status to xrdp.
+if [ "$#" -eq 2 ] && [ "$1" = -d ]; then
+    case "$2" in
+        :|:*[!0-9]*) ;;
+        :*) set -- -d "unix/$2" ;;
+    esac
+fi
+exec "$0.xrdp" "$@"

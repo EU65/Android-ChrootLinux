@@ -1,0 +1,4 @@
+#!/bin/sh
+# Ubuntu 的 xrdp init 脚本会在启动前执行 socksetup，不要在启动后重设权限。
+service dbus start >/dev/null 2>&1 || true
+exec service xrdp start
